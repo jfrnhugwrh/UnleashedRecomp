@@ -38,13 +38,6 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Checkout private game assets
-        uses: actions/checkout@v7
-        with:
-          repository: ${{ secrets.ASSET_REPO }}
-          token: ${{ secrets.ASSET_REPO_TOKEN }}
-          path: .\private
-
       - name: Cache vcpkg
         uses: actions/cache@v6
         with:
@@ -69,10 +62,6 @@ jobs:
           $llvm = "$env:VCINSTALLDIR\Tools\Llvm\${{ matrix.preset.arch }}\bin"
           "Path=$llvm;$env:Path" >> $env:GITHUB_ENV
           & "$llvm\clang-cl.exe" --version
-
-      - name: Prepare private game assets
-        shell: pwsh
-        run: Copy-Item .\private\* .\UnleashedRecompLib\private\ -Force
 
       - name: Configure project
         run: cmake . --preset ${{ env.CMAKE_PRESET }} -DSDL2MIXER_VORBIS=VORBISFILE
