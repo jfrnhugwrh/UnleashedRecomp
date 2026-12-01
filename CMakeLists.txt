@@ -23,6 +23,14 @@ if (APPLE)
     enable_language(OBJC OBJCXX)
 endif()
 
+if (WIN32)
+    # The experimental D3D11 backend replaces D3D12 as the native renderer.
+    # Options are declared at the top level so UnleashedRecompLib (which runs
+    # the shader recompiler with the HLSL cache) can see them too.
+    option(UNLEASHED_RECOMP_D3D12 "Add D3D12 support for rendering" OFF)
+    option(UNLEASHED_RECOMP_D3D11 "Use the experimental D3D11 backend (replaces D3D12)" ON)
+endif()
+
 if (CMAKE_OSX_ARCHITECTURES)
     set(UNLEASHED_RECOMP_ARCHITECTURE ${CMAKE_OSX_ARCHITECTURES})
 elseif(CMAKE_SYSTEM_PROCESSOR)

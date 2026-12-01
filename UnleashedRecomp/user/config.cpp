@@ -306,7 +306,17 @@ CONFIG_DEFINE_ENUM_TEMPLATE(EGraphicsAPI)
 #ifdef UNLEASHED_RECOMP_D3D12
     { "D3D12",  EGraphicsAPI::D3D12 },
 #endif
+#ifdef UNLEASHED_RECOMP_D3D11
+    { "D3D11",  EGraphicsAPI::D3D11 },
+#endif
     { "Vulkan", EGraphicsAPI::Vulkan }
+};
+
+CONFIG_DEFINE_ENUM_TEMPLATE(EParticleEffects)
+{
+    { "Full",    EParticleEffects::Full },
+    { "Reduced", EParticleEffects::Reduced },
+    { "Off",     EParticleEffects::Off }
 };
 
 CONFIG_DEFINE_ENUM_TEMPLATE(EWindowState)

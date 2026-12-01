@@ -1,7 +1,8 @@
 project("UnleashedRecomp")
 
 if (WIN32)
-    option(UNLEASHED_RECOMP_D3D12 "Add D3D12 support for rendering" ON)
+    option(UNLEASHED_RECOMP_D3D12 "Add D3D12 support for rendering" OFF)
+    option(UNLEASHED_RECOMP_D3D11 "Use the experimental D3D11 backend (replaces D3D12)" ON)
 endif()
 
 if (CMAKE_SYSTEM_NAME MATCHES "Linux")
@@ -375,6 +376,18 @@ if (UNLEASHED_RECOMP_D3D12)
     )
 endif()
 
+if (UNLEASHED_RECOMP_D3D11)
+    target_compile_definitions(UnleashedRecomp PRIVATE UNLEASHED_RECOMP_D3D11)
+
+    target_sources(UnleashedRecomp PRIVATE
+        "gpu/d3d11/plume_d3d11.cpp"
+        "gpu/d3d11/d3d11_shader_compiler.cpp"
+    )
+
+    # D3DCompile for the Shader Model 5.0 runtime shader compilation.
+    target_link_libraries(UnleashedRecomp PRIVATE d3dcompiler)
+endif()
+
 if (WIN32)
     target_link_libraries(UnleashedRecomp PRIVATE
         comctl32
@@ -467,6 +480,48 @@ compile_pixel_shader(resolve_msaa_color_8x)
 compile_pixel_shader(resolve_msaa_depth_2x)
 compile_pixel_shader(resolve_msaa_depth_4x)
 compile_pixel_shader(resolve_msaa_depth_8x)
+
+if (UNLEASHED_RECOMP_D3D11)
+    # The experimental D3D11 backend embeds the built-in shaders as HLSL
+    # sources and compiles them to Shader Model 5.0 at runtime (DXIL and
+    # SPIR-V cannot be consumed by D3D11).
+    set(SHADER_SOURCE_OUTPUT_PATH "${CMAKE_CURRENT_SOURCE_DIR}/gpu/shader")
+    set(SHADER_INCLUDE_OUTPUT_PATH "${CMAKE_CURRENT_SOURCE_DIR}/gpu")
+
+    BIN2C(TARGET_OBJ UnleashedRecomp SOURCE_FILE "${SHADER_SOURCE_OUTPUT_PATH}/blend_color_alpha_ps.hlsl" DEST_FILE "${SHADER_SOURCE_OUTPUT_PATH}/blend_color_alpha_ps.hlsl" ARRAY_NAME "g_blend_color_alpha_ps_hlsl" COMPRESSION_TYPE "none")
+    BIN2C(TARGET_OBJ UnleashedRecomp SOURCE_FILE "${SHADER_SOURCE_OUTPUT_PATH}/copy_vs.hlsl" DEST_FILE "${SHADER_SOURCE_OUTPUT_PATH}/copy_vs.hlsl" ARRAY_NAME "g_copy_vs_hlsl" COMPRESSION_TYPE "none")
+    BIN2C(TARGET_OBJ UnleashedRecomp SOURCE_FILE "${SHADER_SOURCE_OUTPUT_PATH}/copy_color_ps.hlsl" DEST_FILE "${SHADER_SOURCE_OUTPUT_PATH}/copy_color_ps.hlsl" ARRAY_NAME "g_copy_color_ps_hlsl" COMPRESSION_TYPE "none")
+    BIN2C(TARGET_OBJ UnleashedRecomp SOURCE_FILE "${SHADER_SOURCE_OUTPUT_PATH}/copy_depth_ps.hlsl" DEST_FILE "${SHADER_SOURCE_OUTPUT_PATH}/copy_depth_ps.hlsl" ARRAY_NAME "g_copy_depth_ps_hlsl" COMPRESSION_TYPE "none")
+    BIN2C(TARGET_OBJ UnleashedRecomp SOURCE_FILE "${SHADER_SOURCE_OUTPUT_PATH}/csd_filter_ps.hlsl" DEST_FILE "${SHADER_SOURCE_OUTPUT_PATH}/csd_filter_ps.hlsl" ARRAY_NAME "g_csd_filter_ps_hlsl" COMPRESSION_TYPE "none")
+    BIN2C(TARGET_OBJ UnleashedRecomp SOURCE_FILE "${SHADER_SOURCE_OUTPUT_PATH}/csd_no_tex_vs.hlsl" DEST_FILE "${SHADER_SOURCE_OUTPUT_PATH}/csd_no_tex_vs.hlsl" ARRAY_NAME "g_csd_no_tex_vs_hlsl" COMPRESSION_TYPE "none")
+    BIN2C(TARGET_OBJ UnleashedRecomp SOURCE_FILE "${SHADER_SOURCE_OUTPUT_PATH}/csd_vs.hlsl" DEST_FILE "${SHADER_SOURCE_OUTPUT_PATH}/csd_vs.hlsl" ARRAY_NAME "g_csd_vs_hlsl" COMPRESSION_TYPE "none")
+    BIN2C(TARGET_OBJ UnleashedRecomp SOURCE_FILE "${SHADER_SOURCE_OUTPUT_PATH}/enhanced_motion_blur_ps.hlsl" DEST_FILE "${SHADER_SOURCE_OUTPUT_PATH}/enhanced_motion_blur_ps.hlsl" ARRAY_NAME "g_enhanced_motion_blur_ps_hlsl" COMPRESSION_TYPE "none")
+    BIN2C(TARGET_OBJ UnleashedRecomp SOURCE_FILE "${SHADER_SOURCE_OUTPUT_PATH}/gamma_correction_ps.hlsl" DEST_FILE "${SHADER_SOURCE_OUTPUT_PATH}/gamma_correction_ps.hlsl" ARRAY_NAME "g_gamma_correction_ps_hlsl" COMPRESSION_TYPE "none")
+    BIN2C(TARGET_OBJ UnleashedRecomp SOURCE_FILE "${SHADER_SOURCE_OUTPUT_PATH}/gaussian_blur_3x3.hlsl" DEST_FILE "${SHADER_SOURCE_OUTPUT_PATH}/gaussian_blur_3x3.hlsl" ARRAY_NAME "g_gaussian_blur_3x3_hlsl" COMPRESSION_TYPE "none")
+    BIN2C(TARGET_OBJ UnleashedRecomp SOURCE_FILE "${SHADER_SOURCE_OUTPUT_PATH}/gaussian_blur_5x5.hlsl" DEST_FILE "${SHADER_SOURCE_OUTPUT_PATH}/gaussian_blur_5x5.hlsl" ARRAY_NAME "g_gaussian_blur_5x5_hlsl" COMPRESSION_TYPE "none")
+    BIN2C(TARGET_OBJ UnleashedRecomp SOURCE_FILE "${SHADER_SOURCE_OUTPUT_PATH}/gaussian_blur_7x7.hlsl" DEST_FILE "${SHADER_SOURCE_OUTPUT_PATH}/gaussian_blur_7x7.hlsl" ARRAY_NAME "g_gaussian_blur_7x7_hlsl" COMPRESSION_TYPE "none")
+    BIN2C(TARGET_OBJ UnleashedRecomp SOURCE_FILE "${SHADER_SOURCE_OUTPUT_PATH}/gaussian_blur_9x9.hlsl" DEST_FILE "${SHADER_SOURCE_OUTPUT_PATH}/gaussian_blur_9x9.hlsl" ARRAY_NAME "g_gaussian_blur_9x9_hlsl" COMPRESSION_TYPE "none")
+    BIN2C(TARGET_OBJ UnleashedRecomp SOURCE_FILE "${SHADER_SOURCE_OUTPUT_PATH}/imgui_ps.hlsl" DEST_FILE "${SHADER_SOURCE_OUTPUT_PATH}/imgui_ps.hlsl" ARRAY_NAME "g_imgui_ps_hlsl" COMPRESSION_TYPE "none")
+    BIN2C(TARGET_OBJ UnleashedRecomp SOURCE_FILE "${SHADER_SOURCE_OUTPUT_PATH}/imgui_vs.hlsl" DEST_FILE "${SHADER_SOURCE_OUTPUT_PATH}/imgui_vs.hlsl" ARRAY_NAME "g_imgui_vs_hlsl" COMPRESSION_TYPE "none")
+    BIN2C(TARGET_OBJ UnleashedRecomp SOURCE_FILE "${SHADER_SOURCE_OUTPUT_PATH}/movie_ps.hlsl" DEST_FILE "${SHADER_SOURCE_OUTPUT_PATH}/movie_ps.hlsl" ARRAY_NAME "g_movie_ps_hlsl" COMPRESSION_TYPE "none")
+    BIN2C(TARGET_OBJ UnleashedRecomp SOURCE_FILE "${SHADER_SOURCE_OUTPUT_PATH}/movie_vs.hlsl" DEST_FILE "${SHADER_SOURCE_OUTPUT_PATH}/movie_vs.hlsl" ARRAY_NAME "g_movie_vs_hlsl" COMPRESSION_TYPE "none")
+    BIN2C(TARGET_OBJ UnleashedRecomp SOURCE_FILE "${SHADER_SOURCE_OUTPUT_PATH}/resolve_msaa_color_2x.hlsl" DEST_FILE "${SHADER_SOURCE_OUTPUT_PATH}/resolve_msaa_color_2x.hlsl" ARRAY_NAME "g_resolve_msaa_color_2x_hlsl" COMPRESSION_TYPE "none")
+    BIN2C(TARGET_OBJ UnleashedRecomp SOURCE_FILE "${SHADER_SOURCE_OUTPUT_PATH}/resolve_msaa_color_4x.hlsl" DEST_FILE "${SHADER_SOURCE_OUTPUT_PATH}/resolve_msaa_color_4x.hlsl" ARRAY_NAME "g_resolve_msaa_color_4x_hlsl" COMPRESSION_TYPE "none")
+    BIN2C(TARGET_OBJ UnleashedRecomp SOURCE_FILE "${SHADER_SOURCE_OUTPUT_PATH}/resolve_msaa_color_8x.hlsl" DEST_FILE "${SHADER_SOURCE_OUTPUT_PATH}/resolve_msaa_color_8x.hlsl" ARRAY_NAME "g_resolve_msaa_color_8x_hlsl" COMPRESSION_TYPE "none")
+    BIN2C(TARGET_OBJ UnleashedRecomp SOURCE_FILE "${SHADER_SOURCE_OUTPUT_PATH}/resolve_msaa_depth_2x.hlsl" DEST_FILE "${SHADER_SOURCE_OUTPUT_PATH}/resolve_msaa_depth_2x.hlsl" ARRAY_NAME "g_resolve_msaa_depth_2x_hlsl" COMPRESSION_TYPE "none")
+    BIN2C(TARGET_OBJ UnleashedRecomp SOURCE_FILE "${SHADER_SOURCE_OUTPUT_PATH}/resolve_msaa_depth_4x.hlsl" DEST_FILE "${SHADER_SOURCE_OUTPUT_PATH}/resolve_msaa_depth_4x.hlsl" ARRAY_NAME "g_resolve_msaa_depth_4x_hlsl" COMPRESSION_TYPE "none")
+    BIN2C(TARGET_OBJ UnleashedRecomp SOURCE_FILE "${SHADER_SOURCE_OUTPUT_PATH}/resolve_msaa_depth_8x.hlsl" DEST_FILE "${SHADER_SOURCE_OUTPUT_PATH}/resolve_msaa_depth_8x.hlsl" ARRAY_NAME "g_resolve_msaa_depth_8x_hlsl" COMPRESSION_TYPE "none")
+
+    # Shared shader includes, resolved at runtime by the D3D11 shader compiler.
+    BIN2C(TARGET_OBJ UnleashedRecomp SOURCE_FILE "${UNLEASHED_RECOMP_TOOLS_ROOT}/XenosRecomp/XenosRecomp/shader_common.h" DEST_FILE "${SHADER_SOURCE_OUTPUT_PATH}/shader_common.h" ARRAY_NAME "g_shader_common_h" COMPRESSION_TYPE "none")
+    BIN2C(TARGET_OBJ UnleashedRecomp SOURCE_FILE "${SHADER_SOURCE_OUTPUT_PATH}/copy_common.hlsli" DEST_FILE "${SHADER_SOURCE_OUTPUT_PATH}/copy_common.hlsli" ARRAY_NAME "g_copy_common_hlsli" COMPRESSION_TYPE "none")
+    BIN2C(TARGET_OBJ UnleashedRecomp SOURCE_FILE "${SHADER_SOURCE_OUTPUT_PATH}/gaussian_blur.hlsli" DEST_FILE "${SHADER_SOURCE_OUTPUT_PATH}/gaussian_blur.hlsli" ARRAY_NAME "g_gaussian_blur_hlsli" COMPRESSION_TYPE "none")
+    BIN2C(TARGET_OBJ UnleashedRecomp SOURCE_FILE "${SHADER_SOURCE_OUTPUT_PATH}/imgui_common.hlsli" DEST_FILE "${SHADER_SOURCE_OUTPUT_PATH}/imgui_common.hlsli" ARRAY_NAME "g_imgui_common_hlsli" COMPRESSION_TYPE "none")
+    BIN2C(TARGET_OBJ UnleashedRecomp SOURCE_FILE "${SHADER_SOURCE_OUTPUT_PATH}/movie_common.hlsli" DEST_FILE "${SHADER_SOURCE_OUTPUT_PATH}/movie_common.hlsli" ARRAY_NAME "g_movie_common_hlsli" COMPRESSION_TYPE "none")
+    BIN2C(TARGET_OBJ UnleashedRecomp SOURCE_FILE "${SHADER_SOURCE_OUTPUT_PATH}/resolve_msaa_color.hlsli" DEST_FILE "${SHADER_SOURCE_OUTPUT_PATH}/resolve_msaa_color.hlsli" ARRAY_NAME "g_resolve_msaa_color_hlsli" COMPRESSION_TYPE "none")
+    BIN2C(TARGET_OBJ UnleashedRecomp SOURCE_FILE "${SHADER_SOURCE_OUTPUT_PATH}/resolve_msaa_depth.hlsli" DEST_FILE "${SHADER_SOURCE_OUTPUT_PATH}/resolve_msaa_depth.hlsli" ARRAY_NAME "g_resolve_msaa_depth_hlsli" COMPRESSION_TYPE "none")
+    BIN2C(TARGET_OBJ UnleashedRecomp SOURCE_FILE "${SHADER_INCLUDE_OUTPUT_PATH}/imgui/imgui_common.h" DEST_FILE "${SHADER_INCLUDE_OUTPUT_PATH}/imgui/imgui_common.h" ARRAY_NAME "g_imgui_imgui_common_h" COMPRESSION_TYPE "none")
+endif()
 
 set(RESOURCES_SOURCE_PATH "${PROJECT_SOURCE_DIR}/../UnleashedRecompResources")
 set(RESOURCES_OUTPUT_PATH "${PROJECT_SOURCE_DIR}/res")

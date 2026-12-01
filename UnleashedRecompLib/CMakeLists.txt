@@ -57,6 +57,12 @@ target_compile_definitions(XenosRecomp PRIVATE
     UNLEASHED_RECOMP
 )
 
+if (UNLEASHED_RECOMP_D3D11)
+    # The experimental D3D11 backend compiles guest shaders from an HLSL
+    # source cache at runtime; emit it alongside the DXIL/SPIR-V caches.
+    target_compile_definitions(XenosRecomp PRIVATE XENOS_RECOMP_HLSL_CACHE)
+endif()
+
 file(GLOB XENOS_RECOMP_SOURCES 
     "${XENOS_RECOMP_ROOT}/*.h"
     "${XENOS_RECOMP_ROOT}/*.cpp"
