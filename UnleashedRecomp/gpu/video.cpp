@@ -40,6 +40,48 @@
 #define UNLEASHED_RECOMP
 #include "../../tools/XenosRecomp/XenosRecomp/shader_common.h"
 
+#ifdef UNLEASHED_RECOMP_D3D11
+#include "d3d11/plume_d3d11.h"
+#include "d3d11/d3d11_shader_compiler.h"
+
+// Experimental D3D11 backend: the built-in shaders are embedded as HLSL
+// sources and compiled to Shader Model 5.0 at runtime (replacing the SM6
+// DXIL/SPIR-V blobs which D3D11 cannot consume).
+#include "shader/blend_color_alpha_ps.hlsl.h"
+#include "shader/copy_vs.hlsl.h"
+#include "shader/copy_color_ps.hlsl.h"
+#include "shader/copy_depth_ps.hlsl.h"
+#include "shader/csd_filter_ps.hlsl.h"
+#include "shader/csd_no_tex_vs.hlsl.h"
+#include "shader/csd_vs.hlsl.h"
+#include "shader/enhanced_motion_blur_ps.hlsl.h"
+#include "shader/gamma_correction_ps.hlsl.h"
+#include "shader/gaussian_blur_3x3.hlsl.h"
+#include "shader/gaussian_blur_5x5.hlsl.h"
+#include "shader/gaussian_blur_7x7.hlsl.h"
+#include "shader/gaussian_blur_9x9.hlsl.h"
+#include "shader/imgui_ps.hlsl.h"
+#include "shader/imgui_vs.hlsl.h"
+#include "shader/movie_ps.hlsl.h"
+#include "shader/movie_vs.hlsl.h"
+#include "shader/resolve_msaa_color_2x.hlsl.h"
+#include "shader/resolve_msaa_color_4x.hlsl.h"
+#include "shader/resolve_msaa_color_8x.hlsl.h"
+#include "shader/resolve_msaa_depth_2x.hlsl.h"
+#include "shader/resolve_msaa_depth_4x.hlsl.h"
+#include "shader/resolve_msaa_depth_8x.hlsl.h"
+
+// Shared shader includes, resolved at runtime by the D3D11 shader compiler.
+#include "shader/shader_common.h.h"
+#include "shader/copy_common.hlsli.h"
+#include "shader/gaussian_blur.hlsli.h"
+#include "shader/imgui_common.hlsli.h"
+#include "shader/movie_common.hlsli.h"
+#include "shader/resolve_msaa_color.hlsli.h"
+#include "shader/resolve_msaa_depth.hlsli.h"
+#include "imgui/imgui_common.h.h"
+#endif
+
 #ifdef UNLEASHED_RECOMP_D3D12
 #include "shader/blend_color_alpha_ps.hlsl.dxil.h"
 #include "shader/copy_vs.hlsl.dxil.h"
@@ -102,6 +144,9 @@ namespace plume
 {
 #ifdef UNLEASHED_RECOMP_D3D12
     extern std::unique_ptr<RenderInterface> CreateD3D12Interface();
+#endif
+#ifdef UNLEASHED_RECOMP_D3D11
+    extern std::unique_ptr<RenderInterface> CreateD3D11Interface();
 #endif
 #ifdef SDL_VULKAN_ENABLED
     extern std::unique_ptr<RenderInterface> CreateVulkanInterface(RenderWindow sdlWindow);
@@ -283,10 +328,16 @@ static Profiler g_swapChainAcquireProfiler;
 static bool g_profilerVisible;
 static bool g_profilerWasToggled;
 
-#ifdef UNLEASHED_RECOMP_D3D12
+#if defined(UNLEASHED_RECOMP_D3D12) || defined(UNLEASHED_RECOMP_D3D11)
 static bool g_vulkan = false;
 #else
 static constexpr bool g_vulkan = true;
+#endif
+
+#ifdef UNLEASHED_RECOMP_D3D11
+static bool g_d3d11 = false;
+#else
+static constexpr bool g_d3d11 = false;
 #endif
 
 static bool g_triangleStripWorkaround = false;
@@ -336,6 +387,47 @@ static std::unique_ptr<RenderPipeline> g_gammaCorrectionPipeline;
 
 struct std::unique_ptr<RenderDescriptorSet> g_textureDescriptorSet;
 struct std::unique_ptr<RenderDescriptorSet> g_samplerDescriptorSet;
+
+#ifdef UNLEASHED_RECOMP_D3D11
+// Windowed descriptor sets used by the experimental D3D11 backend to emulate
+// the bindless heaps (see plume_d3d11.h): sets 0/1/2 are the 2D/3D/Cube
+// texture windows (t0-t15, t16-t31, t32-t47) and set 3 holds the samplers
+// (s0-s15). The guest shaders receive the window-local unit index through the
+// shared constants instead of the global bindless descriptor index.
+static std::unique_ptr<RenderDescriptorSet> g_d3d11WindowSets[3];
+static std::unique_ptr<RenderDescriptorSet> g_d3d11SamplerSet;
+
+struct D3D11UnitState
+{
+    const RenderTexture* textures[3] = {};
+    const RenderTextureView* views[3] = {};
+    const RenderSampler* sampler = nullptr;
+};
+
+static D3D11UnitState g_d3d11UnitStates[16];
+static const RenderSampler* g_d3d11DefaultSampler;
+
+static void D3D11ApplyUnitBindings(uint32_t firstUnit, uint32_t lastUnit)
+{
+    if (!g_d3d11)
+        return;
+
+    for (uint32_t unit = firstUnit; unit <= lastUnit; unit++)
+    {
+        const auto& state = g_d3d11UnitStates[unit];
+
+        for (uint32_t window = 0; window < 3; window++)
+            g_d3d11WindowSets[window]->setTexture(unit, state.textures[window], RenderTextureLayout::SHADER_READ, state.views[window]);
+
+        g_d3d11SamplerSet->setSampler(unit, state.sampler);
+    }
+}
+
+static void D3D11RestoreUnitBindings()
+{
+    D3D11ApplyUnitBindings(0, uint32_t(std::size(g_d3d11UnitStates)) - 1);
+}
+#endif
 
 enum
 {
@@ -785,6 +877,33 @@ static void LoadEmbeddedResources()
         g_shaderCache = std::make_unique<uint8_t[]>(g_spirvCacheDecompressedSize);
         ZSTD_decompress(g_shaderCache.get(), g_spirvCacheDecompressedSize, g_compressedSpirvCache, g_spirvCacheCompressedSize);
     }
+#ifdef UNLEASHED_RECOMP_D3D11
+    else if (g_d3d11)
+    {
+        // The experimental D3D11 backend compiles the guest shaders from the
+        // HLSL source cache at runtime with D3DCompile; DXIL and SPIR-V cannot
+        // be consumed by D3D11.
+        if (g_hlslCacheDecompressedSize != 0)
+        {
+            g_shaderCache = std::make_unique<uint8_t[]>(g_hlslCacheDecompressedSize);
+            ZSTD_decompress(g_shaderCache.get(), g_hlslCacheDecompressedSize, g_compressedHlslCache, g_hlslCacheCompressedSize);
+        }
+        else
+        {
+            assert(false && "D3D11 requires a shader cache generated with XENOS_RECOMP_HLSL_CACHE.");
+        }
+
+        // Register the shared shader includes for runtime preprocessing.
+        plume::D3D11RegisterShaderInclude("../../../tools/XenosRecomp/XenosRecomp/shader_common.h", g_shader_common_h, sizeof(g_shader_common_h));
+        plume::D3D11RegisterShaderInclude("copy_common.hlsli", g_copy_common_hlsli, sizeof(g_copy_common_hlsli));
+        plume::D3D11RegisterShaderInclude("gaussian_blur.hlsli", g_gaussian_blur_hlsli, sizeof(g_gaussian_blur_hlsli));
+        plume::D3D11RegisterShaderInclude("imgui_common.hlsli", g_imgui_common_hlsli, sizeof(g_imgui_common_hlsli));
+        plume::D3D11RegisterShaderInclude("movie_common.hlsli", g_movie_common_hlsli, sizeof(g_movie_common_hlsli));
+        plume::D3D11RegisterShaderInclude("resolve_msaa_color.hlsli", g_resolve_msaa_color_hlsli, sizeof(g_resolve_msaa_color_hlsli));
+        plume::D3D11RegisterShaderInclude("resolve_msaa_depth.hlsli", g_resolve_msaa_depth_hlsli, sizeof(g_resolve_msaa_depth_hlsli));
+        plume::D3D11RegisterShaderInclude("../imgui/imgui_common.h", g_imgui_imgui_common_h, sizeof(g_imgui_imgui_common_h));
+    }
+#endif
 #ifdef UNLEASHED_RECOMP_D3D12
     else
     {
@@ -1294,14 +1413,55 @@ static GuestShader* g_csdShader;
 
 static std::unique_ptr<GuestShader> g_enhancedMotionBlurShader;
 
+#ifdef UNLEASHED_RECOMP_D3D11
+// Compiles a built-in shader from its embedded HLSL source to Shader Model 5.0
+// DXBC at startup, replacing the SM6 DXIL/SPIR-V blobs D3D11 cannot consume.
+static std::unique_ptr<RenderShader> CreateD3D11BuiltinShader(const void* hlsl, size_t hlslSize, const char* name)
+{
+    size_t nameLength = strlen(name);
+    bool vertexShader = nameLength >= 3 && strcmp(name + nameLength - 3, "_vs") == 0;
+
+    Microsoft::WRL::ComPtr<ID3DBlob> bytecode;
+    std::string errors;
+
+    if (!plume::D3D11CompileShader(hlsl, hlslSize, "main", vertexShader ? "vs_5_0" : "ps_5_0", 0, bytecode, &errors))
+    {
+        assert(false && "D3D11 builtin shader compilation failed.");
+        return nullptr;
+    }
+
+    return g_device->createShader(bytecode->GetBufferPointer(), bytecode->GetBufferSize(), "main", RenderShaderFormat::DXIL);
+}
+#endif
+
+#if defined(UNLEASHED_RECOMP_D3D12) || defined(UNLEASHED_RECOMP_D3D11)
+
 #ifdef UNLEASHED_RECOMP_D3D12
 
-#define CREATE_SHADER(NAME) \
+#define CREATE_SHADER_NATIVE(NAME) \
     g_device->createShader( \
         g_vulkan ? g_##NAME##_spirv : g_##NAME##_dxil, \
         g_vulkan ? sizeof(g_##NAME##_spirv) : sizeof(g_##NAME##_dxil), \
         "main", \
         g_vulkan ? RenderShaderFormat::SPIRV : RenderShaderFormat::DXIL)
+
+#else
+
+#define CREATE_SHADER_NATIVE(NAME) \
+    g_device->createShader(g_##NAME##_spirv, sizeof(g_##NAME##_spirv), "main", RenderShaderFormat::SPIRV)
+
+#endif
+
+#ifdef UNLEASHED_RECOMP_D3D11
+
+#define CREATE_SHADER(NAME) \
+    (g_d3d11 ? CreateD3D11BuiltinShader(g_##NAME##_hlsl, sizeof(g_##NAME##_hlsl), #NAME) : CREATE_SHADER_NATIVE(NAME))
+
+#else
+
+#define CREATE_SHADER(NAME) CREATE_SHADER_NATIVE(NAME)
+
+#endif
 
 #else
 
@@ -1624,10 +1784,27 @@ static void BeginCommandList()
     commandList->resetQueryPool(g_queryPools[g_frame].get(), 0, NUM_QUERIES);
     commandList->writeTimestamp(g_queryPools[g_frame].get(), 0);
     commandList->setGraphicsPipelineLayout(g_pipelineLayout.get());
-    commandList->setGraphicsDescriptorSet(g_textureDescriptorSet.get(), 0);
-    commandList->setGraphicsDescriptorSet(g_textureDescriptorSet.get(), 1);
-    commandList->setGraphicsDescriptorSet(g_textureDescriptorSet.get(), 2);
-    commandList->setGraphicsDescriptorSet(g_samplerDescriptorSet.get(), 3);
+
+#ifdef UNLEASHED_RECOMP_D3D11
+    if (g_d3d11)
+    {
+        // Restore the windowed unit bindings (the frame's special passes
+        // overwrite individual slots) and bind the register windows.
+        D3D11RestoreUnitBindings();
+
+        commandList->setGraphicsDescriptorSet(g_d3d11WindowSets[D3D11_TEXTURE_WINDOW_2D].get(), 0);
+        commandList->setGraphicsDescriptorSet(g_d3d11WindowSets[D3D11_TEXTURE_WINDOW_3D].get(), 1);
+        commandList->setGraphicsDescriptorSet(g_d3d11WindowSets[D3D11_TEXTURE_WINDOW_CUBE].get(), 2);
+        commandList->setGraphicsDescriptorSet(g_d3d11SamplerSet.get(), 3);
+    }
+    else
+#endif
+    {
+        commandList->setGraphicsDescriptorSet(g_textureDescriptorSet.get(), 0);
+        commandList->setGraphicsDescriptorSet(g_textureDescriptorSet.get(), 1);
+        commandList->setGraphicsDescriptorSet(g_textureDescriptorSet.get(), 2);
+        commandList->setGraphicsDescriptorSet(g_samplerDescriptorSet.get(), 3);
+    }
 
     g_readyForCommands = true;
     g_readyForCommands.notify_one();
@@ -1673,27 +1850,49 @@ bool Video::CreateHostDevice(const char *sdlVideoDriver, bool graphicsApiRetry)
 
 #ifdef UNLEASHED_RECOMP_D3D12
     g_vulkan = DetectWine() || Config::GraphicsAPI == EGraphicsAPI::Vulkan;
+#elif defined(UNLEASHED_RECOMP_D3D11)
+    // The experimental D3D11 backend replaces D3D12 as the native API; Vulkan
+    // remains the fallback (also used under Wine).
+    g_vulkan = DetectWine() || Config::GraphicsAPI == EGraphicsAPI::Vulkan;
+    g_d3d11 = !g_vulkan;
+#else
+    // Vulkan only.
 #endif
 
     // Attempt to create the possible backends using a vector of function pointers. Whichever succeeds first will be the chosen API.
     using RenderInterfaceFunction = std::unique_ptr<RenderInterface>(void);
     std::vector<RenderInterfaceFunction *> interfaceFunctions;
 
-#ifdef UNLEASHED_RECOMP_D3D12
+#if defined(UNLEASHED_RECOMP_D3D12) || defined(UNLEASHED_RECOMP_D3D11)
     bool allowVulkanRedirection = true;
 
     if (graphicsApiRetry)
     {
         // If we are attempting to create again after a reboot due to a crash, swap the order.
         g_vulkan = !g_vulkan;
+#ifdef UNLEASHED_RECOMP_D3D11
+        g_d3d11 = !g_vulkan;
+#endif
 
         // Don't allow redirection to Vulkan if we are retrying after a crash, 
         // so the user can at least boot the game with D3D12 if Vulkan fails to work.
         allowVulkanRedirection = false;
     }
 
-    interfaceFunctions.push_back(g_vulkan ? CreateVulkanInterfaceWrapper : CreateD3D12Interface);
-    interfaceFunctions.push_back(g_vulkan ? CreateD3D12Interface : CreateVulkanInterfaceWrapper);
+#ifdef UNLEASHED_RECOMP_D3D11
+    // The experimental D3D11 backend is preferred over D3D12; D3D12 remains
+    // available as the secondary native option when compiled in.
+    RenderInterfaceFunction *nativeInterfaceFunction =
+#if defined(UNLEASHED_RECOMP_D3D12) && defined(UNLEASHED_RECOMP_D3D11)
+        (Config::GraphicsAPI == EGraphicsAPI::D3D12) ? &CreateD3D12Interface :
+#endif
+        &CreateD3D11Interface;
+#else
+    RenderInterfaceFunction *nativeInterfaceFunction = &CreateD3D12Interface;
+#endif
+
+    interfaceFunctions.push_back(g_vulkan ? CreateVulkanInterfaceWrapper : nativeInterfaceFunction);
+    interfaceFunctions.push_back(g_vulkan ? nativeInterfaceFunction : CreateVulkanInterfaceWrapper);
 #else
     interfaceFunctions.push_back(CreateVulkanInterfaceWrapper);
 #endif
@@ -1766,6 +1965,10 @@ bool Video::CreateHostDevice(const char *sdlVideoDriver, bool graphicsApiRetry)
 
                 g_vulkan = (interfaceFunction == CreateVulkanInterfaceWrapper);
 #endif
+#ifdef UNLEASHED_RECOMP_D3D11
+                g_d3d11 = (interfaceFunction == &CreateD3D11Interface);
+                g_vulkan = (interfaceFunction == CreateVulkanInterfaceWrapper);
+#endif
                 // Enable triangle strip workaround if we are on AMD, as there is a bug where
                 // restart indices cause triangles to be culled incorrectly. Converting them to degenerate triangles fixes it.
                 g_triangleStripWorkaround = (deviceDescription.vendor == RenderDeviceVendor::AMD);
@@ -1802,6 +2005,11 @@ bool Video::CreateHostDevice(const char *sdlVideoDriver, bool graphicsApiRetry)
         // If we managed to create a device after retrying it in a reboot, remember the one we picked.
         Config::GraphicsAPI = g_vulkan ? EGraphicsAPI::Vulkan : EGraphicsAPI::D3D12;
     }
+#elif defined(UNLEASHED_RECOMP_D3D11)
+    if (graphicsApiRetry)
+    {
+        Config::GraphicsAPI = g_vulkan ? EGraphicsAPI::Vulkan : EGraphicsAPI::D3D11;
+    }
 #endif
 
     g_capabilities = g_device->getCapabilities();
@@ -1834,6 +2042,18 @@ bool Video::CreateHostDevice(const char *sdlVideoDriver, bool graphicsApiRetry)
 
     // Set Anti-Aliasing to nearest supported level.
     Config::AntiAliasing.SnapToNearestAccessibleValue(false);
+
+#ifdef UNLEASHED_RECOMP_D3D11
+    if (g_d3d11)
+    {
+        // The enhanced motion blur (and the 8x MSAA resolve, filtered above)
+        // are heavy DirectX 12-era post effects the experimental D3D11 backend
+        // intentionally does not provide.
+        Config::MotionBlur.InaccessibleValues.emplace(EMotionBlur::Enhanced);
+        if (Config::MotionBlur == EMotionBlur::Enhanced)
+            Config::MotionBlur = EMotionBlur::Original;
+    }
+#endif
 
     g_queue = g_device->createCommandQueue(RenderCommandListType::DIRECT);
 
@@ -1958,6 +2178,44 @@ bool Video::CreateHostDevice(const char *sdlVideoDriver, bool graphicsApiRetry)
     sampler = g_device->createSampler(g_samplerDescs[0]);
     g_samplerDescriptorSet->setSampler(0, sampler.get());
 
+#ifdef UNLEASHED_RECOMP_D3D11
+    if (g_d3d11)
+    {
+        // Create the windowed descriptor sets emulating the bindless heaps.
+        RenderDescriptorSetBuilder windowSetBuilder;
+
+        for (uint32_t window = 0; window < 3; window++)
+        {
+            windowSetBuilder.begin();
+            windowSetBuilder.addTexture(0, D3D11_TEXTURE_WINDOW_STRIDE);
+            windowSetBuilder.end(true, D3D11_TEXTURE_WINDOW_STRIDE);
+            g_d3d11WindowSets[window] = windowSetBuilder.create(g_device.get());
+        }
+
+        windowSetBuilder.begin();
+        windowSetBuilder.addSampler(0, D3D11_MAX_SAMPLER_SLOTS);
+        windowSetBuilder.end(true, D3D11_MAX_SAMPLER_SLOTS);
+        g_d3d11SamplerSet = windowSetBuilder.create(g_device.get());
+
+        // Seed every unit with its window-local index and the default sampler.
+        // Unbound slots read the backend's dummy resources, matching the
+        // bindless null descriptors.
+        g_d3d11DefaultSampler = sampler.get();
+
+        for (uint32_t i = 0; i < std::size(g_d3d11UnitStates); i++)
+        {
+            g_d3d11UnitStates[i].sampler = g_d3d11DefaultSampler;
+            g_sharedConstants.texture2DIndices[i] = i;
+            g_sharedConstants.texture3DIndices[i] = i;
+            g_sharedConstants.textureCubeIndices[i] = i;
+            g_sharedConstants.samplerIndices[i] = i;
+        }
+
+        D3D11RestoreUnitBindings();
+        g_dirtyStates.sharedConstants = true;
+    }
+#endif
+
     pipelineLayoutBuilder.addDescriptorSet(descriptorSetBuilder);
 
     if (g_vulkan)
@@ -1991,7 +2249,10 @@ bool Video::CreateHostDevice(const char *sdlVideoDriver, bool graphicsApiRetry)
 
     g_resolveMsaaColorShaders[0] = CREATE_SHADER(resolve_msaa_color_2x);
     g_resolveMsaaColorShaders[1] = CREATE_SHADER(resolve_msaa_color_4x);
-    g_resolveMsaaColorShaders[2] = CREATE_SHADER(resolve_msaa_color_8x);
+    // The 8x MSAA resolve shaders are a heavy DX12-era feature not provided by
+    // the experimental D3D11 backend (8x MSAA is unavailable there).
+    if (!g_d3d11)
+        g_resolveMsaaColorShaders[2] = CREATE_SHADER(resolve_msaa_color_8x);
 
     for (size_t i = 0; i < std::size(g_resolveMsaaDepthPipelines); i++)
     {
@@ -2005,6 +2266,8 @@ bool Video::CreateHostDevice(const char *sdlVideoDriver, bool graphicsApiRetry)
             pixelShader = CREATE_SHADER(resolve_msaa_depth_4x);
             break;
         case 2:
+            if (g_d3d11)
+                continue;
             pixelShader = CREATE_SHADER(resolve_msaa_depth_8x);
             break;
         }
@@ -2024,15 +2287,23 @@ bool Video::CreateHostDevice(const char *sdlVideoDriver, bool graphicsApiRetry)
         shader = std::make_unique<GuestShader>(ResourceType::PixelShader);
 
     g_gaussianBlurShaders[GAUSSIAN_BLUR_3X3]->shader = CREATE_SHADER(gaussian_blur_3x3);
-    g_gaussianBlurShaders[GAUSSIAN_BLUR_5X5]->shader = CREATE_SHADER(gaussian_blur_5x5);
-    g_gaussianBlurShaders[GAUSSIAN_BLUR_7X7]->shader = CREATE_SHADER(gaussian_blur_7x7);
-    g_gaussianBlurShaders[GAUSSIAN_BLUR_9X9]->shader = CREATE_SHADER(gaussian_blur_9x9);
+    // The heavy blur kernels are non-essential; only the 3x3 blur is provided
+    // by the experimental D3D11 backend.
+    if (!g_d3d11)
+    {
+        g_gaussianBlurShaders[GAUSSIAN_BLUR_5X5]->shader = CREATE_SHADER(gaussian_blur_5x5);
+        g_gaussianBlurShaders[GAUSSIAN_BLUR_7X7]->shader = CREATE_SHADER(gaussian_blur_7x7);
+        g_gaussianBlurShaders[GAUSSIAN_BLUR_9X9]->shader = CREATE_SHADER(gaussian_blur_9x9);
+    }
 
     g_csdFilterShader = std::make_unique<GuestShader>(ResourceType::PixelShader);
     g_csdFilterShader->shader = CREATE_SHADER(csd_filter_ps);
 
     g_enhancedMotionBlurShader = std::make_unique<GuestShader>(ResourceType::PixelShader);
-    g_enhancedMotionBlurShader->shader = CREATE_SHADER(enhanced_motion_blur_ps);
+    // The enhanced motion blur is a heavy non-essential effect; the D3D11
+    // backend falls back to the game's original motion blur instead.
+    if (!g_d3d11)
+        g_enhancedMotionBlurShader->shader = CREATE_SHADER(enhanced_motion_blur_ps);
 
     CreateImGuiBackend();
 
@@ -2629,8 +2900,21 @@ static void ProcDrawImGui(const RenderCommand& cmd)
 
     commandList->setGraphicsPipelineLayout(g_imPipelineLayout.get());
     commandList->setPipeline(pipeline);
-    commandList->setGraphicsDescriptorSet(g_textureDescriptorSet.get(), 0);
-    commandList->setGraphicsDescriptorSet(g_samplerDescriptorSet.get(), 1);
+
+#ifdef UNLEASHED_RECOMP_D3D11
+    if (g_d3d11)
+    {
+        // The ImGui shaders read the 2D window (t0+) and sampler 0 directly.
+        commandList->setGraphicsDescriptorSet(g_d3d11WindowSets[D3D11_TEXTURE_WINDOW_2D].get(), 0);
+        commandList->setGraphicsDescriptorSet(g_d3d11SamplerSet.get(), 1);
+        g_d3d11SamplerSet->setSampler(0, g_d3d11DefaultSampler);
+    }
+    else
+#endif
+    {
+        commandList->setGraphicsDescriptorSet(g_textureDescriptorSet.get(), 0);
+        commandList->setGraphicsDescriptorSet(g_samplerDescriptorSet.get(), 1);
+    }
 
     auto& drawData = *ImGui::GetDrawData();
     commandList->setViewports(RenderViewport(drawData.DisplayPos.x, drawData.DisplayPos.y, drawData.DisplaySize.x, drawData.DisplaySize.y));
@@ -2740,6 +3024,20 @@ static void ProcDrawImGui(const RenderCommand& cmd)
                     if (texture == g_imFontTexture.get())
                         descriptorIndex |= 0x80000000;
 
+#ifdef UNLEASHED_RECOMP_D3D11
+                    if (g_d3d11)
+                    {
+                        // Bind the draw command's texture at window slot 1; the
+                        // shader treats 0 as "no texture", so slot 1 is used.
+                        g_d3d11WindowSets[D3D11_TEXTURE_WINDOW_2D]->setTexture(1, texture->texture,
+                            RenderTextureLayout::SHADER_READ, texture->textureView.get());
+
+                        descriptorIndex = 1;
+                        if (texture == g_imFontTexture.get())
+                            descriptorIndex |= 0x80000000;
+                    }
+#endif
+
                     setPushConstants(&pushConstants.texture2DDescriptorIndex, &descriptorIndex, sizeof(descriptorIndex));
                 }
 
@@ -2760,6 +3058,11 @@ static void ProcDrawImGui(const RenderCommand& cmd)
             }
         }
     }
+
+#ifdef UNLEASHED_RECOMP_D3D11
+    if (g_d3d11)
+        D3D11RestoreUnitBindings();
+#endif
 }
 
 // We have to check for this to properly handle the following situation:
@@ -2933,6 +3236,16 @@ static void ProcExecuteCommandList(const RenderCommand& cmd)
             constants.gammaG = 1.0f / std::clamp(constants.gammaG + offset, 0.1f, 4.0f);
             constants.gammaB = 1.0f / std::clamp(constants.gammaB + offset, 0.1f, 4.0f);
             constants.textureDescriptorIndex = g_intermediaryBackBufferTextureDescriptorIndex;
+#ifdef UNLEASHED_RECOMP_D3D11
+            if (g_d3d11)
+            {
+                // Windowed units: the intermediary back buffer is sampled from
+                // slot 0 of the 2D window.
+                g_d3d11WindowSets[D3D11_TEXTURE_WINDOW_2D]->setTexture(0, g_intermediaryBackBufferTexture.get(),
+                    RenderTextureLayout::SHADER_READ, nullptr);
+                constants.textureDescriptorIndex = 0;
+            }
+#endif
 
             constants.viewportOffsetX = (int32_t(g_swapChain->getWidth()) - int32_t(Video::s_viewportWidth)) / 2;
             constants.viewportOffsetY = (int32_t(g_swapChain->getHeight()) - int32_t(Video::s_viewportHeight)) / 2;
@@ -2958,6 +3271,12 @@ static void ProcExecuteCommandList(const RenderCommand& cmd)
             commandList->barriers(RenderBarrierStage::GRAPHICS, srcBarriers, std::size(srcBarriers));
             commandList->setGraphicsPipelineLayout(g_pipelineLayout.get());
             commandList->setPipeline(g_gammaCorrectionPipeline.get());
+
+#ifdef UNLEASHED_RECOMP_D3D11
+            if (g_d3d11)
+                commandList->setGraphicsDescriptorSet(g_d3d11WindowSets[D3D11_TEXTURE_WINDOW_2D].get(), 0);
+            else
+#endif
             commandList->setGraphicsDescriptorSet(g_textureDescriptorSet.get(), 0);
             SetRootDescriptor(g_uploadAllocators[g_frame].allocate<false>(&constants, sizeof(constants), 0x100), 2);
             commandList->setFramebuffer(framebuffer.get());
@@ -2965,6 +3284,11 @@ static void ProcExecuteCommandList(const RenderCommand& cmd)
             commandList->setScissors(RenderRect(0, 0, g_swapChain->getWidth(), g_swapChain->getHeight()));
             commandList->drawInstanced(6, 1, 0, 0);
             commandList->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(swapChainTexture, RenderTextureLayout::PRESENT));
+
+#ifdef UNLEASHED_RECOMP_D3D11
+            if (g_d3d11)
+                D3D11RestoreUnitBindings();
+#endif
         }
         else
         {
@@ -3532,7 +3856,22 @@ static void ExecutePendingStretchRectCommands(GuestSurface* renderTarget, GuestS
                     commandList->setPipeline(pipeline);
                     commandList->setViewports(RenderViewport(0.0f, 0.0f, float(texture->width), float(texture->height), 0.0f, 1.0f));
                     commandList->setScissors(RenderRect(0, 0, texture->width, texture->height));
+
+#ifdef UNLEASHED_RECOMP_D3D11
+                    if (g_d3d11)
+                    {
+                        // The copy/resolve source is sampled from slot 0 of the
+                        // 2D window instead of the bindless descriptor index.
+                        g_d3d11WindowSets[D3D11_TEXTURE_WINDOW_2D]->setTexture(0, surface->texture,
+                            RenderTextureLayout::SHADER_READ, surface->textureView.get());
+
+                        uint32_t sourceIndex = 0;
+                        commandList->setGraphicsPushConstants(0, &sourceIndex, 0, sizeof(uint32_t));
+                    }
+                    else
+#endif
                     commandList->setGraphicsPushConstants(0, &surface->descriptorIndex, 0, sizeof(uint32_t));
+
                     commandList->drawInstanced(6, 1, 0, 0);
 
                     g_dirtyStates.renderTargetAndDepthStencil = true;
@@ -3555,6 +3894,11 @@ static void ExecutePendingStretchRectCommands(GuestSurface* renderTarget, GuestS
                     if (g_textures[i] == texture)
                         SetTextureInRenderThread(i, texture);
                 }
+
+#ifdef UNLEASHED_RECOMP_D3D11
+                if (g_d3d11)
+                    D3D11RestoreUnitBindings();
+#endif
             }
 
             surface->destinationTextures.clear();
@@ -3777,6 +4121,56 @@ static void SetTextureInRenderThread(uint32_t index, GuestTexture* texture)
 
     auto viewDimension = texture != nullptr ? texture->viewDimension : RenderTextureViewDimension::UNKNOWN;
 
+#ifdef UNLEASHED_RECOMP_D3D11
+    if (g_d3d11)
+    {
+        // Windowed units: the shader receives the unit index and reads the
+        // per-dimension register windows; unbound dimensions use dummies.
+        auto& state = g_d3d11UnitStates[index];
+
+        for (uint32_t window = 0; window < 3; window++)
+        {
+            state.textures[window] = nullptr;
+            state.views[window] = nullptr;
+        }
+
+        if (texture != nullptr)
+        {
+            if (viewDimension == RenderTextureViewDimension::TEXTURE_2D)
+            {
+                state.textures[D3D11_TEXTURE_WINDOW_2D] = texture->texture;
+                state.views[D3D11_TEXTURE_WINDOW_2D] = texture->textureView.get();
+            }
+            else if (viewDimension == RenderTextureViewDimension::TEXTURE_3D)
+            {
+                state.textures[D3D11_TEXTURE_WINDOW_3D] = texture->texture;
+                state.views[D3D11_TEXTURE_WINDOW_3D] = texture->textureView.get();
+            }
+            else if (viewDimension == RenderTextureViewDimension::TEXTURE_CUBE)
+            {
+                state.textures[D3D11_TEXTURE_WINDOW_CUBE] = texture->texture;
+                state.views[D3D11_TEXTURE_WINDOW_CUBE] = texture->textureView.get();
+            }
+        }
+
+        // Check if there's a cubemap texture we recreated and assign it if it's valid. The shader will pick whichever is correct.
+        if (texture != nullptr && viewDimension == RenderTextureViewDimension::TEXTURE_2D && texture->recreatedCubeMapTexture != nullptr)
+        {
+            auto cubeTexture = texture->recreatedCubeMapTexture.get();
+            AddBarrier(cubeTexture, RenderTextureLayout::SHADER_READ);
+            state.textures[D3D11_TEXTURE_WINDOW_CUBE] = cubeTexture->texture;
+            state.views[D3D11_TEXTURE_WINDOW_CUBE] = cubeTexture->textureView.get();
+        }
+
+        D3D11ApplyUnitBindings(index, index);
+
+        SetDirtyValue(g_dirtyStates.sharedConstants, g_sharedConstants.texture2DIndices[index], index);
+        SetDirtyValue(g_dirtyStates.sharedConstants, g_sharedConstants.texture3DIndices[index], index);
+        SetDirtyValue(g_dirtyStates.sharedConstants, g_sharedConstants.textureCubeIndices[index], index);
+        return;
+    }
+#endif
+
     SetDirtyValue(g_dirtyStates.sharedConstants, g_sharedConstants.texture2DIndices[index],
         viewDimension == RenderTextureViewDimension::TEXTURE_2D ? texture->descriptorIndex : TEXTURE_DESCRIPTOR_NULL_TEXTURE_2D);
 
@@ -3798,6 +4192,27 @@ static void SetTextureInRenderThread(uint32_t index, GuestTexture* texture)
 static void SetSurface(uint32_t index, GuestSurface* surface)
 {
     AddBarrier(surface, RenderTextureLayout::SHADER_READ);
+
+#ifdef UNLEASHED_RECOMP_D3D11
+    if (g_d3d11)
+    {
+        auto& state = g_d3d11UnitStates[index];
+
+        state.textures[D3D11_TEXTURE_WINDOW_2D] = surface->texture;
+        state.views[D3D11_TEXTURE_WINDOW_2D] = surface->textureView.get();
+        state.textures[D3D11_TEXTURE_WINDOW_3D] = nullptr;
+        state.views[D3D11_TEXTURE_WINDOW_3D] = nullptr;
+        state.textures[D3D11_TEXTURE_WINDOW_CUBE] = nullptr;
+        state.views[D3D11_TEXTURE_WINDOW_CUBE] = nullptr;
+
+        D3D11ApplyUnitBindings(index, index);
+
+        SetDirtyValue(g_dirtyStates.sharedConstants, g_sharedConstants.texture2DIndices[index], index);
+        SetDirtyValue(g_dirtyStates.sharedConstants, g_sharedConstants.texture3DIndices[index], index);
+        SetDirtyValue(g_dirtyStates.sharedConstants, g_sharedConstants.textureCubeIndices[index], index);
+        return;
+    }
+#endif
 
     SetDirtyValue(g_dirtyStates.sharedConstants, g_sharedConstants.texture2DIndices[index], surface->descriptorIndex);
     SetDirtyValue(g_dirtyStates.sharedConstants, g_sharedConstants.texture3DIndices[index], uint32_t(TEXTURE_DESCRIPTOR_NULL_TEXTURE_3D));
@@ -3851,6 +4266,41 @@ static void ProcSetScissorRect(const RenderCommand& cmd)
     SetDirtyValue<int32_t>(g_dirtyStates.scissorRect, g_scissorRect.right, args.right);
 }
 
+#ifdef UNLEASHED_RECOMP_D3D11
+// Creates a Shader Model 5.0 shader from the HLSL source cache with the given
+// specialization constants baked in. This replaces the DX12-exclusive DXC
+// library linking (lib_6_3 + IDxcLinker) used to specialize guest shaders.
+static std::unique_ptr<RenderShader> CreateD3D11GuestShader(GuestShader* guestShader, uint32_t specConstants)
+{
+    if (g_shaderCache == nullptr || guestShader->shaderCacheEntry == nullptr || guestShader->shaderCacheEntry->hlslSize == 0)
+    {
+        assert(false && "D3D11 guest shader HLSL cache entry is missing.");
+        return nullptr;
+    }
+
+    const char* hlsl = reinterpret_cast<const char*>(g_shaderCache.get() + guestShader->shaderCacheEntry->hlslOffset);
+    bool vertexShader = guestShader->type == ResourceType::VertexShader;
+
+    Microsoft::WRL::ComPtr<ID3DBlob> bytecode;
+    std::string errors;
+
+    if (!plume::D3D11CompileShader(hlsl, guestShader->shaderCacheEntry->hlslSize, "main",
+        vertexShader ? "vs_5_0" : "ps_5_0", specConstants, bytecode, &errors))
+    {
+        assert(false && "D3D11 guest shader compilation failed.");
+        return nullptr;
+    }
+
+    // Keep the compiled DXBC alive alongside the shader; callers hold the
+    // guest shader mutex.
+    guestShader->d3d11ShaderBlobs.push_back(std::make_shared<std::vector<uint8_t>>(
+        reinterpret_cast<uint8_t*>(bytecode->GetBufferPointer()),
+        reinterpret_cast<uint8_t*>(bytecode->GetBufferPointer()) + bytecode->GetBufferSize()));
+
+    return g_device->createShader(bytecode->GetBufferPointer(), bytecode->GetBufferSize(), "main", RenderShaderFormat::DXIL);
+}
+#endif
+
 static RenderShader* GetOrLinkShader(GuestShader* guestShader, uint32_t specConstants)
 {
     if (g_vulkan ||
@@ -3873,6 +4323,12 @@ static RenderShader* GetOrLinkShader(GuestShader* guestShader, uint32_t specCons
 
                 guestShader->shader = g_device->createShader(decoded.data(), decoded.size(), "main", RenderShaderFormat::SPIRV);
             }
+#ifdef UNLEASHED_RECOMP_D3D11
+            else if (g_d3d11)
+            {
+                guestShader->shader = CreateD3D11GuestShader(guestShader, specConstants & guestShader->shaderCacheEntry->specConstantsMask);
+            }
+#endif
             else
             {
                 guestShader->shader = g_device->createShader(g_shaderCache.get() + guestShader->shaderCacheEntry->dxilOffset, 
@@ -3892,7 +4348,7 @@ static RenderShader* GetOrLinkShader(GuestShader* guestShader, uint32_t specCons
     }
 
 #ifdef UNLEASHED_RECOMP_D3D12
-    if (shader == nullptr)
+    if (shader == nullptr && !g_d3d11)
     {
         static Mutex g_compiledSpecConstantLibraryBlobMutex;
         static ankerl::unordered_dense::map<uint32_t, ComPtr<IDxcBlob>> g_compiledSpecConstantLibraryBlobs;
@@ -4002,6 +4458,19 @@ static RenderShader* GetOrLinkShader(GuestShader* guestShader, uint32_t specCons
 
             shader = linkedShader.get();
         }        
+    }
+#endif
+
+#ifdef UNLEASHED_RECOMP_D3D11
+    if (shader == nullptr && g_d3d11)
+    {
+        std::lock_guard lock(guestShader->mutex);
+
+        auto& linkedShader = guestShader->linkedShaders[specConstants];
+        if (linkedShader == nullptr)
+            linkedShader = CreateD3D11GuestShader(guestShader, specConstants);
+
+        shader = linkedShader.get();
     }
 #endif
 
@@ -4408,6 +4877,16 @@ static void ProcSetSamplerState(const RenderCommand& cmd)
             g_samplerDescriptorSet->setSampler(descriptorIndex - 1, sampler.get());
         }
 
+#ifdef UNLEASHED_RECOMP_D3D11
+        if (g_d3d11)
+        {
+            g_d3d11UnitStates[args.index].sampler = sampler.get();
+            g_d3d11SamplerSet->setSampler(args.index, sampler.get());
+            SetDirtyValue(g_dirtyStates.sharedConstants, g_sharedConstants.samplerIndices[args.index], uint32_t(args.index));
+            return;
+        }
+#endif
+
         SetDirtyValue(g_dirtyStates.sharedConstants, g_sharedConstants.samplerIndices[args.index], descriptorIndex - 1);
     }
 }
@@ -4454,8 +4933,37 @@ static void ProcAddPipeline(const RenderCommand& cmd)
 static constexpr int32_t COMMON_DEPTH_BIAS_VALUE = int32_t((1 << 24) * 0.002f);
 static constexpr float COMMON_SLOPE_SCALED_DEPTH_BIAS_VALUE = 1.0f;
 
-static void FlushRenderStateForRenderThread()
+// Particle draw gating (EParticleEffects): every shader pair used by particle
+// materials is recorded here so particle draws can be skipped at draw time,
+// robustly covering all spec-constant variants of the same shaders.
+static Mutex g_particleShaderMutex;
+static ankerl::unordered_dense::set<const GuestShader*> g_particleShaderSet;
+
+static void RegisterParticleShader(const GuestShader* shader)
 {
+    if (shader == nullptr)
+        return;
+
+    std::lock_guard lock(g_particleShaderMutex);
+    g_particleShaderSet.insert(shader);
+}
+
+static bool IsParticleDraw()
+{
+    if (Config::ParticleEffects != EParticleEffects::Off)
+        return false;
+
+    std::lock_guard lock(g_particleShaderMutex);
+    return g_pipelineState.vertexShader != nullptr && g_particleShaderSet.find(g_pipelineState.vertexShader) != g_particleShaderSet.end() ||
+        g_pipelineState.pixelShader != nullptr && g_particleShaderSet.find(g_pipelineState.pixelShader) != g_particleShaderSet.end();
+}
+
+static bool FlushRenderStateForRenderThread()
+{
+    // Skip heavy particle effects entirely when disabled.
+    if (IsParticleDraw())
+        return false;
+
     auto renderTarget = g_pipelineState.colorWriteEnable ? g_renderTarget : nullptr;
     auto depthStencil = g_pipelineState.zEnable ? g_depthStencil : nullptr;
 
@@ -4548,6 +5056,7 @@ static void FlushRenderStateForRenderThread()
         commandList->setIndexBuffer(&g_indexBufferView);
 
     g_dirtyStates = DirtyStates(false);
+    return true;
 }
 
 static RenderPrimitiveTopology ConvertPrimitiveType(uint32_t primitiveType)
@@ -4640,7 +5149,8 @@ static void ProcDrawPrimitive(const RenderCommand& cmd)
         UnsetInstancingStream();
     }
 
-    FlushRenderStateForRenderThread();
+    if (!FlushRenderStateForRenderThread())
+        return;
 
     auto& commandList = g_commandLists[g_frame];
 
@@ -4674,7 +5184,8 @@ static void ProcDrawIndexedPrimitive(const RenderCommand& cmd)
         UnsetInstancingStream();
 
     SetPrimitiveType(args.primitiveType);
-    FlushRenderStateForRenderThread();
+    if (!FlushRenderStateForRenderThread())
+        return;
 
     g_commandLists[g_frame]->drawIndexedInstanced(args.primCount, 1, args.startIndex, args.baseVertexIndex, 0);
 }
@@ -4729,7 +5240,8 @@ static void ProcDrawPrimitiveUP(const RenderCommand& cmd)
             args.csdFilterState == CsdFilterState::On ? g_csdFilterShader.get() : g_csdShader);
     }
 
-    FlushRenderStateForRenderThread();
+    if (!FlushRenderStateForRenderThread())
+        return;
 
     if (indexCount != 0)
         g_commandLists[g_frame]->drawIndexedInstanced(indexCount, 1, 0, 0, 0);
@@ -5165,6 +5677,27 @@ static GuestShader* CreatePixelShader(const be<uint32_t>* function)
     return CreateShader(function, ResourceType::PixelShader);
 }
 
+// Computes the internal rendering resolution. On the experimental D3D11
+// backend this is capped to 1280x720 (scaling down uniformly to preserve the
+// aspect ratio) as a performance measure, replacing the DX12-era render sizes.
+static void GetInternalRenderSize(uint32_t& width, uint32_t& height)
+{
+    width = uint32_t(round(Video::s_viewportWidth * Config::ResolutionScale));
+    height = uint32_t(round(Video::s_viewportHeight * Config::ResolutionScale));
+
+#ifdef UNLEASHED_RECOMP_D3D11
+    if (g_d3d11)
+    {
+        float scale = std::min(1280.0f / std::max(width, 1u), 720.0f / std::max(height, 1u));
+        if (scale < 1.0f)
+        {
+            width = std::max(uint32_t(round(width * scale)), 1u);
+            height = std::max(uint32_t(round(height * scale)), 1u);
+        }
+    }
+#endif
+}
+
 static void SetPixelShader(GuestDevice* device, GuestShader* shader)
 {
     RenderCommand cmd;
@@ -5203,15 +5736,16 @@ static void ProcSetPixelShader(const RenderCommand& cmd)
 
             default:
             {
+                uint32_t internalWidth, internalHeight;
+                GetInternalRenderSize(internalWidth, internalHeight);
+
                 if (g_aspectRatio >= WIDE_ASPECT_RATIO)
                 {
-                    size_t height = round(Video::s_viewportHeight * Config::ResolutionScale);
-
-                    if (height > 1440)
+                    if (internalHeight > 1440)
                         shaderIndex = GAUSSIAN_BLUR_9X9;
-                    else if (height > 1080)
+                    else if (internalHeight > 1080)
                         shaderIndex = GAUSSIAN_BLUR_7X7;
-                    else if (height > 720)
+                    else if (internalHeight > 720)
                         shaderIndex = GAUSSIAN_BLUR_5X5;
                     else
                         shaderIndex = GAUSSIAN_BLUR_3X3;
@@ -5219,13 +5753,11 @@ static void ProcSetPixelShader(const RenderCommand& cmd)
                 else
                 {
                     // Narrow aspect ratios should check for width to account for VERT+.
-                    size_t width = round(Video::s_viewportWidth * Config::ResolutionScale);
-
-                    if (width > 2560)
+                    if (internalWidth > 2560)
                         shaderIndex = GAUSSIAN_BLUR_9X9;
-                    else if (width > 1920)
+                    else if (internalWidth > 1920)
                         shaderIndex = GAUSSIAN_BLUR_7X7;
-                    else if (width > 1280)
+                    else if (internalWidth > 1280)
                         shaderIndex = GAUSSIAN_BLUR_5X5;
                     else
                         shaderIndex = GAUSSIAN_BLUR_3X3;
@@ -5235,9 +5767,17 @@ static void ProcSetPixelShader(const RenderCommand& cmd)
             }
             }
 
+#ifdef UNLEASHED_RECOMP_D3D11
+            // The experimental D3D11 backend only provides the 3x3 blur; the
+            // heavier kernels were removed as non-essential.
+            if (g_gaussianBlurShaders[shaderIndex]->shader == nullptr)
+                shaderIndex = GAUSSIAN_BLUR_3X3;
+#endif
+
             shader = g_gaussianBlurShaders[shaderIndex].get();
         }
-        else if (shader->shaderCacheEntry->hash == 0x6B9732B4CD7E7740 && Config::MotionBlur == EMotionBlur::Enhanced)
+        else if (shader->shaderCacheEntry->hash == 0x6B9732B4CD7E7740 && Config::MotionBlur == EMotionBlur::Enhanced &&
+            g_enhancedMotionBlurShader != nullptr && g_enhancedMotionBlurShader->shader != nullptr)
         {
             shader = g_enhancedMotionBlurShader.get();
         }
@@ -5897,8 +6437,8 @@ static void SetResolution(be<uint32_t>* device)
 {
     Video::ComputeViewportDimensions();
 
-    uint32_t width = uint32_t(round(Video::s_viewportWidth * Config::ResolutionScale));
-    uint32_t height = uint32_t(round(Video::s_viewportHeight * Config::ResolutionScale));
+    uint32_t width, height;
+    GetInternalRenderSize(width, height);
     device[46] = width == 0 ? 880 : width;
     device[47] = height == 0 ? 720 : height;
 }
@@ -6851,6 +7391,16 @@ static void CompileParticleMaterialPipeline(const Hedgehog::Sparkle::CParticleMa
     pipelineState.vertexShader = reinterpret_cast<GuestShader*>(noneFindResult->second->m_VertexShaders.begin()->second->m_spCode->m_pD3DVertexShader.get());
     pipelineState.pixelShader = reinterpret_cast<GuestShader*>(defaultFindResult->second.m_PixelShaders.begin()->second->m_spCode->m_pD3DPixelShader.get());
     pipelineState.vertexDeclaration = isMeshShader ? unoptimizedVertexDeclaration : sparkleVertexDeclaration;
+
+    // Always record the particle shaders so particle draws can be gated even
+    // when their pipelines are not compiled at all.
+    RegisterParticleShader(pipelineState.vertexShader);
+    RegisterParticleShader(pipelineState.pixelShader);
+
+    // With particle effects off, no pipelines are compiled; the pipeline task
+    // token destructs via RAII and model loading continues immediately.
+    if (Config::ParticleEffects == EParticleEffects::Off)
+        return;
     pipelineState.zWriteEnable = false;
     pipelineState.zFunc = RenderComparisonFunction::GREATER_EQUAL;
     pipelineState.alphaBlendEnable = true;
@@ -6891,8 +7441,9 @@ static void CompileParticleMaterialPipeline(const Hedgehog::Sparkle::CParticleMa
         };
 
     // Mesh particles can use both cull modes. Quad particles are only NONE.
+    // The reduced particle effect level only compiles the essential cull mode.
     RenderCullMode cullModes[] = { RenderCullMode::NONE, RenderCullMode::BACK };
-    uint32_t cullModeCount = isMeshShader ? std::size(cullModes) : 1;
+    uint32_t cullModeCount = isMeshShader && Config::ParticleEffects == EParticleEffects::Full ? std::size(cullModes) : 1;
     RenderFormat renderTargetFormats[] = { RenderFormat::R16G16B16A16_FLOAT, RenderFormat::R8G8B8A8_UNORM };
 
     for (size_t i = 0; i < cullModeCount; i++)
@@ -7284,6 +7835,10 @@ static void PipelineTaskConsumerThread()
                         {
                             for (auto& shader : g_gaussianBlurShaders)
                             {
+                                // Heavy blur kernels are not present on the D3D11 backend.
+                                if (shader->shader == nullptr)
+                                    continue;
+
                                 auto newPipelineState = pipelineState;
                                 newPipelineState.pixelShader = shader.get();
                                 createGraphicsPipeline(newPipelineState, "Precompiled Gaussian Blur Pipeline");
@@ -7292,9 +7847,13 @@ static void PipelineTaskConsumerThread()
                         // Compile enhanced motion blur shader.
                         else if (hash == 0x6B9732B4CD7E7740)
                         {
-                            auto newPipelineState = pipelineState;
-                            newPipelineState.pixelShader = g_enhancedMotionBlurShader.get();
-                            createGraphicsPipeline(newPipelineState, "Precompiled Enhanced Motion Blur Pipeline");
+                            // The enhanced motion blur is not present on the D3D11 backend.
+                            if (g_enhancedMotionBlurShader != nullptr && g_enhancedMotionBlurShader->shader != nullptr)
+                            {
+                                auto newPipelineState = pipelineState;
+                                newPipelineState.pixelShader = g_enhancedMotionBlurShader.get();
+                                createGraphicsPipeline(newPipelineState, "Precompiled Enhanced Motion Blur Pipeline");
+                            }
                         }
                     }
                 

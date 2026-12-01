@@ -8,6 +8,11 @@ struct ShaderCacheEntry
     const uint32_t spirvOffset;
     const uint32_t spirvSize;
     const uint32_t specConstantsMask;
+    // HLSL source cache for the experimental D3D11 backend (Shader Model 5.0
+    // runtime compilation). Placed before guestShader so legacy aggregate
+    // initializers without HLSL values remain valid.
+    const uint32_t hlslOffset;
+    const uint32_t hlslSize;
     struct GuestShader* guestShader;
 };
 
@@ -21,3 +26,7 @@ extern const size_t g_dxilCacheDecompressedSize;
 extern const uint8_t g_compressedSpirvCache[];
 extern const size_t g_spirvCacheCompressedSize;
 extern const size_t g_spirvCacheDecompressedSize;
+
+extern const uint8_t g_compressedHlslCache[];
+extern const size_t g_hlslCacheCompressedSize;
+extern const size_t g_hlslCacheDecompressedSize;

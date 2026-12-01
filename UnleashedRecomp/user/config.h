@@ -71,7 +71,17 @@ enum class EGraphicsAPI : uint32_t
 #ifdef UNLEASHED_RECOMP_D3D12
     D3D12,
 #endif
+#ifdef UNLEASHED_RECOMP_D3D11
+    D3D11,
+#endif
     Vulkan
+};
+
+enum class EParticleEffects : uint32_t
+{
+    Full,
+    Reduced,
+    Off
 };
 
 enum class EWindowState : uint32_t

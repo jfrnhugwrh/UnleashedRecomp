@@ -292,6 +292,10 @@ struct GuestShader : GuestResource
     std::vector<ComPtr<IDxcBlob>> shaderBlobs;
     ComPtr<IDxcBlobEncoding> libraryBlob;
 #endif
+#ifdef UNLEASHED_RECOMP_D3D11
+    // Cached SM5.0 DXBC blobs for each baked specialization constant variant.
+    std::vector<std::shared_ptr<std::vector<uint8_t>>> d3d11ShaderBlobs;
+#endif
 #ifdef ASYNC_PSO_DEBUG
     const char* name = "<unknown>";
 #endif
