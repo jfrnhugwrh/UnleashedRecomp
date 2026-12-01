@@ -1,10 +1,88 @@
-name: Build
+name: Build Windows
 
 on:
   workflow_dispatch:
 
 jobs:
-  build:
-    name: Build all supported platforms
-    uses: ./.github/workflows/validate.yml
-    secrets: inherit
+  build-windows:
+    name: Windows (${{ matrix.preset.name }})
+    runs-on: ${{ matrix.preset.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        preset:
+          - name: x64-Clang-Debug
+            arch: x64
+            runner: windows-latest
+          - name: x64-Clang-Release
+            arch: x64
+            runner: windows-latest
+          - name: x64-Clang-RelWithDebInfo
+            arch: x64
+            runner: windows-latest
+          - name: arm64-Clang-Debug
+            arch: arm64
+            runner: windows-11-arm
+          - name: arm64-Clang-Release
+            arch: arm64
+            runner: windows-11-arm
+          - name: arm64-Clang-RelWithDebInfo
+            arch: arm64
+            runner: windows-11-arm
+    env:
+      CMAKE_PRESET: ${{ matrix.preset.name }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Checkout private game assets
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ secrets.ASSET_REPO }}
+          token: ${{ secrets.ASSET_REPO_TOKEN }}
+          path: .\private
+
+      - name: Cache vcpkg
+        uses: actions/cache@v6
+        with:
+          path: |
+            ./thirdparty/vcpkg/downloads
+            ./thirdparty/vcpkg/packages
+          key: vcpkg-windows-${{ matrix.preset.arch }}-${{ hashFiles('vcpkg.json') }}
+          restore-keys: |
+            vcpkg-windows-${{ matrix.preset.arch }}-
+
+      - name: Install Ninja
+        run: choco install ninja --no-progress
+
+      - name: Configure Visual Studio environment
+        uses: TheMrMilchmann/setup-msvc-dev@v4
+        with:
+          arch: ${{ matrix.preset.arch }}
+
+      - name: Add Visual Studio LLVM to PATH
+        shell: pwsh
+        run: |
+          $llvm = "$env:VCINSTALLDIR\Tools\Llvm\${{ matrix.preset.arch }}\bin"
+          "Path=$llvm;$env:Path" >> $env:GITHUB_ENV
+          & "$llvm\clang-cl.exe" --version
+
+      - name: Prepare private game assets
+        shell: pwsh
+        run: Copy-Item .\private\* .\UnleashedRecompLib\private\ -Force
+
+      - name: Configure project
+        run: cmake . --preset ${{ env.CMAKE_PRESET }} -DSDL2MIXER_VORBIS=VORBISFILE
+
+      - name: Build project
+        run: cmake --build .\out\build\${{ env.CMAKE_PRESET }} --target UnleashedRecomp
+
+      - name: Upload Windows executable
+        uses: actions/upload-artifact@v7
+        with:
+          name: UnleashedRecomp-Windows-${{ env.CMAKE_PRESET }}
+          path: .\out\build\${{ env.CMAKE_PRESET }}\UnleashedRecomp\UnleashedRecomp.exe
+          if-no-files-found: error
