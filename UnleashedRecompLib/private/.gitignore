@@ -1,2 +1,7 @@
+# Build inputs. These are checked in for this fork so CI does not need a
+# separate asset repository or token, so they must stay addable.
 *
 !.gitignore
+!default.xex
+!default.xexp
+!shader.ar

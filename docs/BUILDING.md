@@ -10,14 +10,18 @@ git clone --recurse-submodules https://github.com/hedge-dev/UnleashedRecomp.git
 ### Windows
 If you skipped the `--recurse-submodules` argument during cloning, you can run `update_submodules.bat` to ensure the submodules are pulled.
 
-## 2. Add the Required Game Files
+## 2. Required Game Files
 
-Copy the following files from the game and place them inside `./UnleashedRecompLib/private/`:
+The build inputs live in `./UnleashedRecompLib/private/` and are checked into this
+repository, so no extra download or asset repository is needed:
 - `default.xex`
 - `default.xexp`
 - `shader.ar`
 
-These files are located in the game's root directory, apart from `default.xexp`, which must be obtained via the title update package.
+Nothing has to be copied for a normal build, including in CI. Only replace these
+files if you are building against a different game revision: they come from the
+game's root directory, apart from `default.xexp`, which must be obtained via the
+title update package.
 
 > [!TIP]
 > It is recommended that you install the game using [an existing Unleashed Recompiled release](https://github.com/hedge-dev/UnleashedRecomp/releases/latest) to acquire these files, otherwise you'll need to rely on third-party tools to extract them.
