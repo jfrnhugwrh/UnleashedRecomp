@@ -209,6 +209,18 @@ namespace plume
         FlattenRegisterSpaces(result);
         BoundDescriptorHeapArrays(result, 16);
 
+        // Shader Model 6 function attributes (as emitted by DXC for library
+        // compilation) are rejected by D3DCompile; D3D11 gets the stage from
+        // the profile instead.
+        for (const char *attribute : { "[shader(\"vertex\")] ", "[shader(\"vertex\")]",
+                                       "[shader(\"pixel\")] ", "[shader(\"pixel\")]",
+                                       "[shader(\"geometry\")] ", "[shader(\"geometry\")]" })
+        {
+            size_t offset;
+            while ((offset = result.find(attribute)) != std::string::npos)
+                result.erase(offset, strlen(attribute));
+        }
+
         // Texture2DMS sample count template parameters are SM6 syntax; D3D11
         // infers the sample count from the bound resource.
         {
@@ -221,7 +233,18 @@ namespace plume
         }
 
         // select() is a Shader Model 6 intrinsic; emulate it with a ternary.
-        result += "\n#define select(cond, a, b) ((cond) ? (a) : (b))\n";
+        // The define has to precede the first use, which happens inside the
+        // shader prelude (getWeights2D), so it is prepended rather than
+        // appended. min16float/min16uint are also SM6-only spellings.
+        std::string defines =
+            "#define select(cond, a, b) ((cond) ? (a) : (b))\n"
+            "#define min16float float\n"
+            "#define min16float2 float2\n"
+            "#define min16float3 float3\n"
+            "#define min16float4 float4\n"
+            "#define min16uint uint\n";
+
+        result.insert(0, defines);
 
         return result;
     }

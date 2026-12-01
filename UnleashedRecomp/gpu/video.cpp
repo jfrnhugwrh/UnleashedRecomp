@@ -43,6 +43,7 @@
 #ifdef UNLEASHED_RECOMP_D3D11
 #include "d3d11/plume_d3d11.h"
 #include "d3d11/d3d11_shader_compiler.h"
+#include "d3d11/d3d11_hlsl_recompiler.h"
 
 // Experimental D3D11 backend: the built-in shaders are embedded as HLSL
 // sources and compiled to Shader Model 5.0 at runtime (replacing the SM6
@@ -880,18 +881,11 @@ static void LoadEmbeddedResources()
 #ifdef UNLEASHED_RECOMP_D3D11
     else if (g_d3d11)
     {
-        // The experimental D3D11 backend compiles the guest shaders from the
-        // HLSL source cache at runtime with D3DCompile; DXIL and SPIR-V cannot
-        // be consumed by D3D11.
-        if (g_hlslCacheDecompressedSize != 0)
-        {
-            g_shaderCache = std::make_unique<uint8_t[]>(g_hlslCacheDecompressedSize);
-            ZSTD_decompress(g_shaderCache.get(), g_hlslCacheDecompressedSize, g_compressedHlslCache, g_hlslCacheCompressedSize);
-        }
-        else
-        {
-            assert(false && "D3D11 requires a shader cache generated with XENOS_RECOMP_HLSL_CACHE.");
-        }
+        // The experimental D3D11 backend compiles guest shaders to Shader Model
+        // 5.0 with D3DCompile; DXIL and SPIR-V cannot be consumed by D3D11.
+        // XenosRecomp has no HLSL cache switch yet, so the HLSL is regenerated
+        // at runtime instead (see CreateD3D11GuestShader below and
+        // d3d11/d3d11_hlsl_recompiler.h) and no source cache is loaded here.
 
         // Register the shared shader includes for runtime preprocessing.
         plume::D3D11RegisterShaderInclude("../../../tools/XenosRecomp/XenosRecomp/shader_common.h", g_shader_common_h, sizeof(g_shader_common_h));
@@ -4267,24 +4261,36 @@ static void ProcSetScissorRect(const RenderCommand& cmd)
 }
 
 #ifdef UNLEASHED_RECOMP_D3D11
-// Creates a Shader Model 5.0 shader from the HLSL source cache with the given
-// specialization constants baked in. This replaces the DX12-exclusive DXC
-// library linking (lib_6_3 + IDxcLinker) used to specialize guest shaders.
+// The shader_common.h prelude the guest shader translator prepends. It is the
+// same file the offline tool reads, embedded into the executable by the BIN2C
+// call in CMakeLists.txt.
+static std::string_view GetGuestShaderCommonInclude()
+{
+    return std::string_view(reinterpret_cast<const char*>(g_shader_common_h), sizeof(g_shader_common_h));
+}
+
+// Creates a Shader Model 5.0 shader with the given specialization constants
+// baked in. This replaces the DX12-exclusive DXC library linking (lib_6_3 +
+// IDxcLinker) used to specialize guest shaders.
+//
+// The HLSL comes from the guest shader itself: XenosRecomp cannot emit an HLSL
+// cache yet, so CreateShader translates the guest container through the same
+// recompiler the offline tool uses (d3d11/d3d11_hlsl_recompiler.h).
 static std::unique_ptr<RenderShader> CreateD3D11GuestShader(GuestShader* guestShader, uint32_t specConstants)
 {
-    if (g_shaderCache == nullptr || guestShader->shaderCacheEntry == nullptr || guestShader->shaderCacheEntry->hlslSize == 0)
+    if (!guestShader->d3d11HlslGenerated || guestShader->d3d11Hlsl.empty())
     {
-        assert(false && "D3D11 guest shader HLSL cache entry is missing.");
+        assert(false && "D3D11 guest shader could not be translated to HLSL.");
         return nullptr;
     }
 
-    const char* hlsl = reinterpret_cast<const char*>(g_shaderCache.get() + guestShader->shaderCacheEntry->hlslOffset);
+    const std::string& hlsl = guestShader->d3d11Hlsl;
     bool vertexShader = guestShader->type == ResourceType::VertexShader;
 
     Microsoft::WRL::ComPtr<ID3DBlob> bytecode;
     std::string errors;
 
-    if (!plume::D3D11CompileShader(hlsl, guestShader->shaderCacheEntry->hlslSize, "main",
+    if (!plume::D3D11CompileShader(hlsl.data(), hlsl.size(), "main",
         vertexShader ? "vs_5_0" : "ps_5_0", specConstants, bytecode, &errors))
     {
         assert(false && "D3D11 guest shader compilation failed.");
@@ -4311,7 +4317,19 @@ static RenderShader* GetOrLinkShader(GuestShader* guestShader, uint32_t specCons
 
         if (guestShader->shader == nullptr)
         {
-            assert(guestShader->shaderCacheEntry != nullptr);
+#ifdef UNLEASHED_RECOMP_D3D11
+            // Guest shaders that are not in the shader cache (and the
+            // hand-written built-ins above) have no cache entry at all; on
+            // D3D11 they can still be compiled from their translated HLSL.
+            if (g_d3d11)
+            {
+                assert(guestShader->shaderCacheEntry != nullptr || guestShader->d3d11HlslGenerated);
+            }
+            else
+#endif
+            {
+                assert(guestShader->shaderCacheEntry != nullptr);
+            }
 
             if (g_vulkan)
             {
@@ -4326,7 +4344,12 @@ static RenderShader* GetOrLinkShader(GuestShader* guestShader, uint32_t specCons
 #ifdef UNLEASHED_RECOMP_D3D11
             else if (g_d3d11)
             {
-                guestShader->shader = CreateD3D11GuestShader(guestShader, specConstants & guestShader->shaderCacheEntry->specConstantsMask);
+                // The cache entry only contributes its specialization constant
+                // mask; the HLSL itself was regenerated from the guest shader.
+                if (guestShader->shaderCacheEntry != nullptr)
+                    specConstants &= guestShader->shaderCacheEntry->specConstantsMask;
+
+                guestShader->shader = CreateD3D11GuestShader(guestShader, specConstants);
             }
 #endif
             else
@@ -5568,7 +5591,19 @@ static ShaderCacheEntry* FindShaderCacheEntry(XXH64_hash_t hash)
 
 static GuestShader* CreateShader(const be<uint32_t>* function, ResourceType resourceType)
 {
-    XXH64_hash_t hash = XXH3_64bits(function, function[1] + function[2]);
+    const uint32_t functionSize = function[1] + function[2];
+    XXH64_hash_t hash = XXH3_64bits(function, functionSize);
+
+#ifdef UNLEASHED_RECOMP_D3D11
+    // The D3D11 backend has no HLSL in the shader cache, but the guest shader
+    // container is still available here, so translate it to Shader Model 5.0
+    // HLSL now and keep it on the GuestShader for CreateD3D11GuestShader.
+    // NOTE: keep the result by value; the generator returns a std::string, so a
+    // string_view here would dangle.
+    std::string d3d11Hlsl = g_d3d11 ?
+        plume::D3D11GenerateGuestShaderHlsl(function, functionSize, GetGuestShaderCommonInclude()) :
+        std::string();
+#endif
 
     auto findResult = FindShaderCacheEntry(hash);
     GuestShader* shader = nullptr;
@@ -5600,6 +5635,14 @@ static GuestShader* CreateShader(const be<uint32_t>* function, ResourceType reso
         shader = g_userHeap.AllocPhysical<GuestShader>(resourceType);
     else
         shader->AddRef();
+
+#ifdef UNLEASHED_RECOMP_D3D11
+    if (g_d3d11 && !d3d11Hlsl.empty())
+    {
+        shader->d3d11Hlsl = std::move(d3d11Hlsl);
+        shader->d3d11HlslGenerated = true;
+    }
+#endif
 
     if (hash == 0x31173204A896098A)
         g_csdShader = shader;

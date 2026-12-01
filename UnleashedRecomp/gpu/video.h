@@ -295,6 +295,12 @@ struct GuestShader : GuestResource
 #ifdef UNLEASHED_RECOMP_D3D11
     // Cached SM5.0 DXBC blobs for each baked specialization constant variant.
     std::vector<std::shared_ptr<std::vector<uint8_t>>> d3d11ShaderBlobs;
+
+    // Shader Model 5.0 HLSL regenerated from the guest shader container on
+    // first use. XenosRecomp cannot emit an HLSL cache yet, so the D3D11
+    // backend translates the shader itself (d3d11/d3d11_hlsl_recompiler.h).
+    std::string d3d11Hlsl;
+    bool d3d11HlslGenerated = false;
 #endif
 #ifdef ASYNC_PSO_DEBUG
     const char* name = "<unknown>";
