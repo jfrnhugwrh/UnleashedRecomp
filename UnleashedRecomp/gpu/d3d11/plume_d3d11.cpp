@@ -14,6 +14,10 @@
 #include <cassert>
 #include <cstring>
 
+// D3DCreateBlob is declared in d3dcompiler.h; <d3d11.h> only pulls in
+// <d3dcommon.h>, so relying on the PCH for it is not portable.
+#include <d3dcompiler.h>
+
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "d3dcompiler.lib")
@@ -544,24 +548,37 @@ namespace plume
             D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
             srvDesc.Format = format;
 
+            // D3D11 SRV descriptors select the first mip with MostDetailedMip
+            // (there is no MipSlice member on D3D11_*_SRV).
             switch (viewDesc.dimension)
             {
             case RenderTextureViewDimension::TEXTURE_3D:
                 srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE3D;
-                srvDesc.Texture3D.MipSlice = mipSlice;
+                srvDesc.Texture3D.MostDetailedMip = mipSlice;
                 srvDesc.Texture3D.MipLevels = mipLevels;
                 break;
 
             case RenderTextureViewDimension::TEXTURE_CUBE:
                 srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
-                srvDesc.TextureCube.MipSlice = mipSlice;
+                srvDesc.TextureCube.MostDetailedMip = mipSlice;
                 srvDesc.TextureCube.MipLevels = mipLevels;
                 break;
 
             case RenderTextureViewDimension::TEXTURE_1D:
-                srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE1D;
-                srvDesc.Texture1D.MipSlice = mipSlice;
-                srvDesc.Texture1D.MipLevels = mipLevels;
+                if (desc.arraySize > 1)
+                {
+                    srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE1DARRAY;
+                    srvDesc.Texture1DArray.MostDetailedMip = mipSlice;
+                    srvDesc.Texture1DArray.MipLevels = mipLevels;
+                    srvDesc.Texture1DArray.FirstArraySlice = arrayIndex;
+                    srvDesc.Texture1DArray.ArraySize = arraySize;
+                }
+                else
+                {
+                    srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE1D;
+                    srvDesc.Texture1D.MostDetailedMip = mipSlice;
+                    srvDesc.Texture1D.MipLevels = mipLevels;
+                }
                 break;
 
             default:
@@ -572,7 +589,7 @@ namespace plume
                 else if (desc.arraySize > 1)
                 {
                     srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
-                    srvDesc.Texture2DArray.MipSlice = mipSlice;
+                    srvDesc.Texture2DArray.MostDetailedMip = mipSlice;
                     srvDesc.Texture2DArray.MipLevels = mipLevels;
                     srvDesc.Texture2DArray.FirstArraySlice = arrayIndex;
                     srvDesc.Texture2DArray.ArraySize = arraySize;
@@ -580,7 +597,7 @@ namespace plume
                 else
                 {
                     srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-                    srvDesc.Texture2D.MipSlice = mipSlice;
+                    srvDesc.Texture2D.MostDetailedMip = mipSlice;
                     srvDesc.Texture2D.MipLevels = mipLevels;
                 }
                 break;
@@ -886,14 +903,18 @@ namespace plume
         }
 
         // Root descriptors replace the D3D12 raw-address constant buffers.
-        for (uint32_t rootIndex = 0; rootIndex < 4; rootIndex++)
+        // The partial-buffer binding entry points only exist on
+        // ID3D11DeviceContext1, so they are issued through that interface.
+        ID3D11DeviceContext1 *context1 = device->immediateContext1.Get();
+
+        for (uint32_t rootIndex = 0; context1 != nullptr && rootIndex < 4; rootIndex++)
         {
             const auto &rootBinding = boundRootDescriptors[rootIndex];
             if (!rootBinding.valid || rootBinding.reference.ref == nullptr)
                 continue;
 
             const auto *buffer = static_cast<const D3D11Buffer *>(rootBinding.reference.ref);
-            if (buffer->d3d == nullptr)
+            if (buffer->d3d == nullptr || rootBinding.reference.offset >= buffer->size)
                 continue;
 
             ID3D11Buffer *cb = buffer->d3d.Get();
@@ -903,16 +924,16 @@ namespace plume
             switch (rootIndex)
             {
             case D3D11_REGISTER_VERTEX_CONSTANTS:
-                context->VSSetConstantBuffers1(0, 1, &cb, &firstConstant, &numConstants);
+                context1->VSSetConstantBuffers1(0, 1, &cb, &firstConstant, &numConstants);
                 break;
 
             case D3D11_REGISTER_PIXEL_CONSTANTS:
-                context->PSSetConstantBuffers1(1, 1, &cb, &firstConstant, &numConstants);
+                context1->PSSetConstantBuffers1(1, 1, &cb, &firstConstant, &numConstants);
                 break;
 
             case D3D11_REGISTER_SHARED_CONSTANTS:
-                context->VSSetConstantBuffers1(2, 1, &cb, &firstConstant, &numConstants);
-                context->PSSetConstantBuffers1(2, 1, &cb, &firstConstant, &numConstants);
+                context1->VSSetConstantBuffers1(2, 1, &cb, &firstConstant, &numConstants);
+                context1->PSSetConstantBuffers1(2, 1, &cb, &firstConstant, &numConstants);
                 break;
 
             default:
@@ -1689,8 +1710,17 @@ namespace plume
         if (d3d == nullptr || textures.empty())
             return false;
 
-        *textureIndex = d3d->GetCurrentBackBufferIndex();
-        currentTextureIndex = *textureIndex;
+        // GetCurrentBackBufferIndex is an IDXGISwapChain3 method; the backend
+        // keeps an IDXGISwapChain1, so query for the newer interface and fall
+        // back to our own counter where the runtime is too old.
+        Microsoft::WRL::ComPtr<IDXGISwapChain3> swapChain3;
+        if (SUCCEEDED(d3d.As(&swapChain3)))
+            currentTextureIndex = swapChain3->GetCurrentBackBufferIndex();
+
+        // Without the flip-model index, the texture just presented is known to
+        // be free again, so cycle through the buffers in order.
+        currentTextureIndex %= textureCount;
+        *textureIndex = currentTextureIndex;
         return true;
     }
 
@@ -1782,6 +1812,9 @@ namespace plume
         d3d->GetImmediateContext(immediateContext.GetAddressOf());
         d3d.As(&d3d1);
         d3d.As(&dxgiDevice);
+
+        if (immediateContext != nullptr)
+            immediateContext.As(&immediateContext1);
 
         DXGI_ADAPTER_DESC adapterDesc = {};
         adapter->GetDesc(&adapterDesc);
@@ -1998,7 +2031,9 @@ namespace plume
 
         if (data != nullptr && size >= 4 && memcmp(data, dxbcMagic, 4) == 0)
         {
-            D3DCreateBlob(size, shader->bytecode.GetAddressOf());
+            if (FAILED(D3DCreateBlob(size, shader->bytecode.GetAddressOf())) || shader->bytecode == nullptr)
+                return shader;
+
             memcpy(shader->bytecode->GetBufferPointer(), data, size);
             return shader;
         }
@@ -2037,7 +2072,15 @@ namespace plume
         }
         else if (desc.magFilter == RenderFilter::NEAREST)
         {
-            samplerDesc.Filter = D3D11_FILTER_MIN_LINEAR_MAG_POINT_MIP_POINT;
+            // D3D11 has no combined linear-min / point-mag / point-mip token;
+            // its table only carries MIN_LINEAR_MAG_MIP_POINT and
+            // MIN_LINEAR_MAG_POINT_MIP_LINEAR. Encode the requested combination
+            // (standard reduction) by hand - the nearest match that keeps both
+            // the min and mag filters exact.
+            samplerDesc.Filter = D3D11_ENCODE_BASIC_FILTER(
+                D3D11_FILTER_TYPE_LINEAR, D3D11_FILTER_TYPE_POINT,
+                desc.mipmapMode == RenderMipmapMode::NEAREST ? D3D11_FILTER_TYPE_POINT : D3D11_FILTER_TYPE_LINEAR,
+                D3D11_FILTER_REDUCTION_TYPE_STANDARD);
         }
 
         samplerDesc.AddressU = ConvertAddressMode(desc.addressU);
@@ -2105,7 +2148,7 @@ namespace plume
 
         if (vertexShader != nullptr && vertexShader->bytecode != nullptr && desc.inputElementsCount != 0)
         {
-            std::vector<D3D11_INPUT_ELEMENT> inputElements(desc.inputElementsCount);
+            std::vector<D3D11_INPUT_ELEMENT_DESC> inputElements(desc.inputElementsCount);
             for (uint32_t i = 0; i < desc.inputElementsCount; i++)
             {
                 const auto &element = desc.inputElements[i];

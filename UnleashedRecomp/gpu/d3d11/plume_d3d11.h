@@ -91,7 +91,10 @@ namespace plume
 
     struct D3D11BufferFormattedView : RenderBufferFormattedView
     {
-        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+        // Kept as a plume format (not DXGI_FORMAT) because the descriptor set
+        // re-resolves it to a DXGI format plus a texel size when the view is
+        // created; DXGI_FORMAT tells us nothing about the element size.
+        RenderFormat format = RenderFormat::UNKNOWN;
     };
 
     struct D3D11Buffer : RenderBuffer
@@ -415,6 +418,10 @@ namespace plume
         Microsoft::WRL::ComPtr<ID3D11Device> d3d;
         Microsoft::WRL::ComPtr<ID3D11Device1> d3d1;
         Microsoft::WRL::ComPtr<ID3D11DeviceContext> immediateContext;
+        // Same object, queried for ID3D11DeviceContext1: the *1 constant buffer
+        // binding entry points used for sub-allocated constant buffers live on
+        // the interface, not on ID3D11DeviceContext.
+        Microsoft::WRL::ComPtr<ID3D11DeviceContext1> immediateContext1;
         Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDevice;
         Microsoft::WRL::ComPtr<IDXGIAdapter> dxgiAdapter;
 
