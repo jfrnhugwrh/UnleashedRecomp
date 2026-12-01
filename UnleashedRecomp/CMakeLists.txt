@@ -379,22 +379,46 @@ endif()
 if (UNLEASHED_RECOMP_D3D11)
     target_compile_definitions(UnleashedRecomp PRIVATE UNLEASHED_RECOMP_D3D11)
 
+    # XenosRecomp's guest shader translator is compiled into the game so the
+    # backend can regenerate Shader Model 5.0 HLSL from the guest shader at
+    # runtime (the offline tool has no HLSL cache switch yet).
+    set(UNLEASHED_RECOMP_XENOS_RECOMP_GAME_ROOT "${UNLEASHED_RECOMP_TOOLS_ROOT}/XenosRecomp/XenosRecomp")
+    set(UNLEASHED_RECOMP_HLSL_SUPPORT_HEADER "${CMAKE_CURRENT_SOURCE_DIR}/gpu/d3d11/d3d11_hlsl_recompiler_support.h")
+
     target_sources(UnleashedRecomp PRIVATE
         "gpu/d3d11/plume_d3d11.cpp"
         "gpu/d3d11/d3d11_shader_compiler.cpp"
+        "gpu/d3d11/d3d11_hlsl_recompiler.cpp"
+        "${UNLEASHED_RECOMP_XENOS_RECOMP_GAME_ROOT}/shader_recompiler.cpp"
     )
+
+    target_include_directories(UnleashedRecomp PRIVATE "${UNLEASHED_RECOMP_XENOS_RECOMP_GAME_ROOT}")
+
+    # shader_recompiler.cpp expects XenosRecomp's precompiled header contents
+    # (fmt and the be<T> wrapper), not the game's: the game's stdafx.h already
+    # supplies be<T> via xbox.h, and the pch.h also pulls in dxcapi/xxhash,
+    # which the runtime generator does not use. The support header replaces
+    # the PCH for that one file and carries the UNLEASHED_RECOMP define the
+    # shipped caches were generated with.
+    if (WIN32)
+        set_source_files_properties("${UNLEASHED_RECOMP_XENOS_RECOMP_GAME_ROOT}/shader_recompiler.cpp"
+            PROPERTIES SKIP_PRECOMPILE_HEADERS ON COMPILE_OPTIONS "/FI${UNLEASHED_RECOMP_HLSL_SUPPORT_HEADER}")
+    else()
+        set_source_files_properties("${UNLEASHED_RECOMP_XENOS_RECOMP_GAME_ROOT}/shader_recompiler.cpp"
+            PROPERTIES SKIP_PRECOMPILE_HEADERS ON COMPILE_OPTIONS "-include;${UNLEASHED_RECOMP_HLSL_SUPPORT_HEADER}")
+    endif()
+
+    # The bridge includes the support header itself; keep the game's PCH out.
+    set_source_files_properties("gpu/d3d11/d3d11_hlsl_recompiler.cpp"
+        PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 
     # D3DCompile for the Shader Model 5.0 runtime shader compilation.
     target_link_libraries(UnleashedRecomp PRIVATE d3dcompiler)
 
-    # The D3D11 guest shader path expects an HLSL source cache, but the
-    # XenosRecomp pinned in tools/ cannot emit one (it has no
-    # XENOS_RECOMP_HLSL_CACHE switch and always writes six-field
-    # ShaderCacheEntry initializers, so hlslOffset/hlslSize stay 0).
-    # Defining this makes video.cpp reference g_compressedHlslCache and its
-    # sizes, which nothing defines, so the exe fails to link. Leave it off
-    # until XenosRecomp grows the switch; guest shaders created without HLSL
-    # source are rejected at runtime instead of failing the build.
+    # Optional HLSL source cache. Guest shaders are normally translated to
+    # Shader Model 5.0 at runtime (d3d11/d3d11_hlsl_recompiler.h); enabling
+    # this expects XenosRecomp to bake an HLSL cache, which the pinned
+    # revision cannot do yet, so it stays off and the runtime path is used.
     option(UNLEASHED_RECOMP_D3D11_HLSL_CACHE "Use the HLSL source cache XenosRecomp does not generate yet" OFF)
     if (UNLEASHED_RECOMP_D3D11_HLSL_CACHE)
         target_compile_definitions(UnleashedRecomp PRIVATE UNLEASHED_RECOMP_D3D11_HLSL_CACHE)
