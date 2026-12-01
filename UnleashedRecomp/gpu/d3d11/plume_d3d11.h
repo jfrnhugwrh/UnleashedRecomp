@@ -370,7 +370,7 @@ namespace plume
     struct D3D11CommandQueue : RenderCommandQueue
     {
         D3D11Device *device = nullptr;
-        RenderCommandListType type = RenderCommandListType::GRAPHICS;
+        RenderCommandListType type = RenderCommandListType::DIRECT;
         std::mutex executionMutex;
 
         D3D11CommandQueue(D3D11Device *device, RenderCommandListType type);

@@ -226,7 +226,7 @@ namespace plume
         bufferDesc.ByteWidth = UINT((desc.size + 15) & ~15ull);
         bufferDesc.MiscFlags = 0;
 
-        if (desc.flags & RenderBufferFlag::STRUCTURED)
+        if (desc.flags & RenderBufferFlag::STORAGE)
         {
             bufferDesc.MiscFlags |= D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
             bufferDesc.StructureByteStride = 4;
