@@ -15,6 +15,3 @@ jobs:
   build:
     needs: authorize
     uses: ./.github/workflows/validate.yml
-    secrets:
-      ASSET_REPO: ${{ secrets.ASSET_REPO }}
-      ASSET_REPO_TOKEN: ${{ secrets.ASSET_REPO_TOKEN }}
