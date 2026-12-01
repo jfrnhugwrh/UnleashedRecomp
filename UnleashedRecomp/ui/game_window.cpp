@@ -155,16 +155,26 @@ int Window_OnSDLEvent(void*, SDL_Event* event)
     return 0;
 }
 
-void GameWindow::Init(const char* sdlVideoDriver)
+bool GameWindow::Init(const char* sdlVideoDriver)
 {
 #ifdef __linux__
     SDL_SetHint("SDL_APP_ID", "io.github.hedge_dev.unleashedrecomp");
 #endif
 
-    if (SDL_VideoInit(sdlVideoDriver) != 0 && sdlVideoDriver)
+    if (SDL_VideoInit(sdlVideoDriver) != 0)
     {
-        LOGFN_ERROR("Failed to initialise the SDL video driver: \"{}\". Falling back to default.", sdlVideoDriver);
-        SDL_VideoInit(nullptr);
+        if (sdlVideoDriver == nullptr)
+        {
+            LOGFN_ERROR("Failed to initialise SDL video: {}", SDL_GetError());
+            return false;
+        }
+
+        LOGFN_ERROR("Failed to initialise the SDL video driver: \"{}\" ({}). Falling back to default.", sdlVideoDriver, SDL_GetError());
+        if (SDL_VideoInit(nullptr) != 0)
+        {
+            LOGFN_ERROR("Failed to initialise the default SDL video driver: {}", SDL_GetError());
+            return false;
+        }
     }
 
     auto videoDriverName = SDL_GetCurrentVideoDriver();
@@ -173,7 +183,6 @@ void GameWindow::Init(const char* sdlVideoDriver)
         LOGFN("SDL video driver: \"{}\"", videoDriverName);
 
     SDL_EventState(SDL_SYSWMEVENT, SDL_ENABLE);
-    SDL_AddEventWatch(Window_OnSDLEvent, s_pWindow);
 
 #ifdef _WIN32
     SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE);
@@ -191,6 +200,11 @@ void GameWindow::Init(const char* sdlVideoDriver)
         GameWindow::ResetDimensions();
 
     s_pWindow = SDL_CreateWindow("Unleashed Recompiled", s_x, s_y, s_width, s_height, GetWindowFlags());
+    if (s_pWindow == nullptr)
+    {
+        LOGFN_ERROR("Failed to create the game window: {}", SDL_GetError());
+        return false;
+    }
 
     if (IsFullscreen())
         SDL_ShowCursor(SDL_DISABLE);
@@ -203,7 +217,15 @@ void GameWindow::Init(const char* sdlVideoDriver)
 
     SDL_SysWMinfo info;
     SDL_VERSION(&info.version);
-    SDL_GetWindowWMInfo(s_pWindow, &info);
+    if (SDL_GetWindowWMInfo(s_pWindow, &info) != SDL_TRUE)
+    {
+        LOGFN_ERROR("Failed to retrieve the native game window handle: {}", SDL_GetError());
+        SDL_DestroyWindow(s_pWindow);
+        s_pWindow = nullptr;
+        return false;
+    }
+
+    SDL_AddEventWatch(Window_OnSDLEvent, s_pWindow);
 
 #if defined(_WIN32)
     s_renderWindow = info.info.win.window;
@@ -227,6 +249,7 @@ void GameWindow::Init(const char* sdlVideoDriver)
     SetTitleBarColour();
 
     SDL_ShowWindow(s_pWindow);
+    return true;
 }
 
 void GameWindow::Update()

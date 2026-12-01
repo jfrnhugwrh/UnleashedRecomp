@@ -1840,7 +1840,8 @@ bool Video::CreateHostDevice(const char *sdlVideoDriver, bool graphicsApiRetry)
     ImGui::CreateContext();
     ImPlot::CreateContext();
 
-    GameWindow::Init(sdlVideoDriver);
+    if (!GameWindow::Init(sdlVideoDriver))
+        return false;
 
 #ifdef UNLEASHED_RECOMP_D3D12
     g_vulkan = DetectWine() || Config::GraphicsAPI == EGraphicsAPI::Vulkan;
