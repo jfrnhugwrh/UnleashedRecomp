@@ -47,6 +47,6 @@ public:
     static std::vector<SDL_DisplayMode> GetDisplayModes(bool ignoreInvalidModes = true, bool ignoreRefreshRates = true);
     static int FindNearestDisplayMode();
     static bool IsPositionValid();
-    static void Init(const char* sdlVideoDriver = nullptr);
+    static bool Init(const char* sdlVideoDriver = nullptr);
     static void Update();
 };
