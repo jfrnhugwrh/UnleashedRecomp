@@ -57,11 +57,14 @@ target_compile_definitions(XenosRecomp PRIVATE
     UNLEASHED_RECOMP
 )
 
-if (UNLEASHED_RECOMP_D3D11)
-    # The experimental D3D11 backend compiles guest shaders from an HLSL
-    # source cache at runtime; emit it alongside the DXIL/SPIR-V caches.
-    target_compile_definitions(XenosRecomp PRIVATE XENOS_RECOMP_HLSL_CACHE)
-endif()
+# NOTE: the experimental D3D11 backend would like an HLSL source cache emitted
+# alongside the DXIL/SPIR-V ones, but the XenosRecomp pinned in tools/ does not
+# implement XENOS_RECOMP_HLSL_CACHE: it only ever writes g_compressedDxilCache /
+# g_compressedSpirvCache and six-field ShaderCacheEntry initializers. Defining
+# the macro here did nothing except make video.cpp reference
+# g_compressedHlslCache / g_hlslCacheCompressedSize / g_hlslCacheDecompressedSize,
+# which then failed to link. Add the switch to XenosRecomp first, then restore
+# the define (see the HLSL-cache block in UnleashedRecomp/CMakeLists.txt).
 
 file(GLOB XENOS_RECOMP_SOURCES 
     "${XENOS_RECOMP_ROOT}/*.h"

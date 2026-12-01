@@ -883,6 +883,7 @@ static void LoadEmbeddedResources()
         // The experimental D3D11 backend compiles the guest shaders from the
         // HLSL source cache at runtime with D3DCompile; DXIL and SPIR-V cannot
         // be consumed by D3D11.
+#ifdef UNLEASHED_RECOMP_D3D11_HLSL_CACHE
         if (g_hlslCacheDecompressedSize != 0)
         {
             g_shaderCache = std::make_unique<uint8_t[]>(g_hlslCacheDecompressedSize);
@@ -892,6 +893,11 @@ static void LoadEmbeddedResources()
         {
             assert(false && "D3D11 requires a shader cache generated with XENOS_RECOMP_HLSL_CACHE.");
         }
+#else
+        // No HLSL source cache: XenosRecomp does not emit one yet, so the three
+        // cache symbols above would be unresolved and the exe would not link.
+        // Guest shaders are rejected by CreateD3D11GuestShader() below instead.
+#endif
 
         // Register the shared shader includes for runtime preprocessing.
         plume::D3D11RegisterShaderInclude("../../../tools/XenosRecomp/XenosRecomp/shader_common.h", g_shader_common_h, sizeof(g_shader_common_h));

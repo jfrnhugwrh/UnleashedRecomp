@@ -386,6 +386,19 @@ if (UNLEASHED_RECOMP_D3D11)
 
     # D3DCompile for the Shader Model 5.0 runtime shader compilation.
     target_link_libraries(UnleashedRecomp PRIVATE d3dcompiler)
+
+    # The D3D11 guest shader path expects an HLSL source cache, but the
+    # XenosRecomp pinned in tools/ cannot emit one (it has no
+    # XENOS_RECOMP_HLSL_CACHE switch and always writes six-field
+    # ShaderCacheEntry initializers, so hlslOffset/hlslSize stay 0).
+    # Defining this makes video.cpp reference g_compressedHlslCache and its
+    # sizes, which nothing defines, so the exe fails to link. Leave it off
+    # until XenosRecomp grows the switch; guest shaders created without HLSL
+    # source are rejected at runtime instead of failing the build.
+    option(UNLEASHED_RECOMP_D3D11_HLSL_CACHE "Use the HLSL source cache XenosRecomp does not generate yet" OFF)
+    if (UNLEASHED_RECOMP_D3D11_HLSL_CACHE)
+        target_compile_definitions(UnleashedRecomp PRIVATE UNLEASHED_RECOMP_D3D11_HLSL_CACHE)
+    endif()
 endif()
 
 if (WIN32)
