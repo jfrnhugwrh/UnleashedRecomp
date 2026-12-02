@@ -217,17 +217,100 @@ namespace plume
         return result;
     }
 
+    static DXGI_FORMAT ConvertTextureResourceFormat(RenderFormat format)
+    {
+        switch (format)
+        {
+        case RenderFormat::D32_FLOAT:         return DXGI_FORMAT_R32_TYPELESS;
+        case RenderFormat::D32_FLOAT_S8_UINT: return DXGI_FORMAT_R32G8X24_TYPELESS;
+        case RenderFormat::D16_UNORM:         return DXGI_FORMAT_R16_TYPELESS;
+        default:                              return ConvertFormat(format);
+        }
+    }
+
+    static DXGI_FORMAT ConvertShaderResourceViewFormat(RenderFormat format)
+    {
+        switch (format)
+        {
+        case RenderFormat::R32G32B32A32_TYPELESS: return DXGI_FORMAT_R32G32B32A32_FLOAT;
+        case RenderFormat::R32G32B32_TYPELESS:    return DXGI_FORMAT_R32G32B32_FLOAT;
+        case RenderFormat::R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+        case RenderFormat::R32G32_TYPELESS:       return DXGI_FORMAT_R32G32_FLOAT;
+        case RenderFormat::R8G8B8A8_TYPELESS:     return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case RenderFormat::R16G16_TYPELESS:       return DXGI_FORMAT_R16G16_FLOAT;
+        case RenderFormat::R32_TYPELESS:
+        case RenderFormat::D32_FLOAT:             return DXGI_FORMAT_R32_FLOAT;
+        case RenderFormat::D32_FLOAT_S8_UINT:     return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+        case RenderFormat::R8G8_TYPELESS:         return DXGI_FORMAT_R8G8_UNORM;
+        case RenderFormat::R16_TYPELESS:
+        case RenderFormat::D16_UNORM:             return DXGI_FORMAT_R16_UNORM;
+        case RenderFormat::R8_TYPELESS:           return DXGI_FORMAT_R8_UNORM;
+        case RenderFormat::BC1_TYPELESS:          return DXGI_FORMAT_BC1_UNORM;
+        case RenderFormat::BC2_TYPELESS:          return DXGI_FORMAT_BC2_UNORM;
+        case RenderFormat::BC3_TYPELESS:          return DXGI_FORMAT_BC3_UNORM;
+        case RenderFormat::BC4_TYPELESS:          return DXGI_FORMAT_BC4_UNORM;
+        case RenderFormat::BC5_TYPELESS:          return DXGI_FORMAT_BC5_UNORM;
+        case RenderFormat::BC6H_TYPELESS:         return DXGI_FORMAT_BC6H_UF16;
+        case RenderFormat::BC7_TYPELESS:          return DXGI_FORMAT_BC7_UNORM;
+        default:                                  return ConvertFormat(format);
+        }
+    }
+
+    static DXGI_FORMAT ConvertDepthStencilViewFormat(RenderFormat format)
+    {
+        switch (format)
+        {
+        case RenderFormat::R32_TYPELESS:
+        case RenderFormat::D32_FLOAT:         return DXGI_FORMAT_D32_FLOAT;
+        case RenderFormat::D32_FLOAT_S8_UINT: return DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+        case RenderFormat::R16_TYPELESS:
+        case RenderFormat::D16_UNORM:         return DXGI_FORMAT_D16_UNORM;
+        default:                              return ConvertFormat(format);
+        }
+    }
+
+    static DXGI_FORMAT ConvertRenderTargetViewFormat(RenderFormat format)
+    {
+        switch (format)
+        {
+        case RenderFormat::R32G32B32A32_TYPELESS: return DXGI_FORMAT_R32G32B32A32_FLOAT;
+        case RenderFormat::R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+        case RenderFormat::R32G32_TYPELESS:       return DXGI_FORMAT_R32G32_FLOAT;
+        case RenderFormat::R8G8B8A8_TYPELESS:     return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case RenderFormat::R16G16_TYPELESS:       return DXGI_FORMAT_R16G16_FLOAT;
+        case RenderFormat::R32_TYPELESS:          return DXGI_FORMAT_R32_FLOAT;
+        case RenderFormat::R8G8_TYPELESS:         return DXGI_FORMAT_R8G8_UNORM;
+        case RenderFormat::R16_TYPELESS:          return DXGI_FORMAT_R16_FLOAT;
+        case RenderFormat::R8_TYPELESS:           return DXGI_FORMAT_R8_UNORM;
+        default:                                  return ConvertFormat(format);
+        }
+    }
+
     // ---------------------------------------------------------------------
     // Buffers
     // ---------------------------------------------------------------------
 
     D3D11Buffer::D3D11Buffer(D3D11Device *device, const RenderBufferDesc &desc)
         : device(device)
+        , heapType(desc.heapType)
     {
         this->size = desc.size;
+        deviceAddress = reinterpret_cast<uint64_t>(this);
+
+        // Upload buffers are used both for CPU-side texture/buffer staging
+        // (with flags == NONE) and for sub-allocated constant+vertex+index ring
+        // allocations. D3D11 forbids BindFlags == 0 on DYNAMIC buffers and also
+        // forbids combining D3D11_BIND_CONSTANT_BUFFER with VERTEX/INDEX, so
+        // upload buffers are backed by persistent CPU memory and uploaded into
+        // dedicated D3D11 resources at copy/bind time.
+        if (desc.heapType == RenderHeapType::UPLOAD)
+        {
+            cpuData.resize(std::max<size_t>(size_t(desc.size), 16));
+            return;
+        }
 
         D3D11_BUFFER_DESC bufferDesc = {};
-        bufferDesc.ByteWidth = UINT((desc.size + 15) & ~15ull);
+        bufferDesc.ByteWidth = std::max<UINT>(UINT((desc.size + 15) & ~15ull), 16u);
         bufferDesc.MiscFlags = 0;
 
         if (desc.flags & RenderBufferFlag::STORAGE)
@@ -236,50 +319,41 @@ namespace plume
             bufferDesc.StructureByteStride = 4;
         }
 
-        switch (desc.heapType)
+        if (desc.heapType == RenderHeapType::READBACK)
         {
-        case RenderHeapType::UPLOAD:
-            bufferDesc.Usage = D3D11_USAGE_DYNAMIC;
-            bufferDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-            break;
-
-        case RenderHeapType::READBACK:
             bufferDesc.Usage = D3D11_USAGE_STAGING;
             bufferDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-            break;
-
-        default:
+            bufferDesc.BindFlags = 0;
+        }
+        else
+        {
             bufferDesc.Usage = D3D11_USAGE_DEFAULT;
             bufferDesc.CPUAccessFlags = 0;
-            break;
+
+            if (desc.flags & RenderBufferFlag::CONSTANT)
+            {
+                bufferDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+            }
+            else
+            {
+                if (desc.flags & RenderBufferFlag::VERTEX)
+                    bufferDesc.BindFlags |= D3D11_BIND_VERTEX_BUFFER;
+                if (desc.flags & RenderBufferFlag::INDEX)
+                    bufferDesc.BindFlags |= D3D11_BIND_INDEX_BUFFER;
+                if (desc.flags & (RenderBufferFlag::STORAGE | RenderBufferFlag::FORMATTED | RenderBufferFlag::UNORDERED_ACCESS))
+                    bufferDesc.BindFlags |= D3D11_BIND_SHADER_RESOURCE;
+                if (desc.flags & RenderBufferFlag::UNORDERED_ACCESS)
+                    bufferDesc.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
+
+                if (bufferDesc.BindFlags == 0)
+                    bufferDesc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+            }
         }
-
-        if (desc.flags & RenderBufferFlag::CONSTANT)
-            bufferDesc.BindFlags |= D3D11_BIND_CONSTANT_BUFFER;
-        if (desc.flags & RenderBufferFlag::VERTEX)
-            bufferDesc.BindFlags |= D3D11_BIND_VERTEX_BUFFER;
-        if (desc.flags & RenderBufferFlag::INDEX)
-            bufferDesc.BindFlags |= D3D11_BIND_INDEX_BUFFER;
-        if (desc.flags & (RenderBufferFlag::STORAGE | RenderBufferFlag::FORMATTED | RenderBufferFlag::UNORDERED_ACCESS))
-            bufferDesc.BindFlags |= D3D11_BIND_SHADER_RESOURCE;
-        if (desc.flags & RenderBufferFlag::UNORDERED_ACCESS)
-            bufferDesc.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
-
-        // Staging/dynamic buffers cannot have bind flags.
-        if (bufferDesc.Usage != D3D11_USAGE_DEFAULT)
-            bufferDesc.BindFlags = 0;
-
-        // Keep constant buffers 16-byte aligned in size (D3D11 requirement).
-        if (bufferDesc.BindFlags & D3D11_BIND_CONSTANT_BUFFER)
-            bufferDesc.ByteWidth = UINT((desc.size + 15) & ~15ull);
 
         this->desc = bufferDesc;
 
         HRESULT hr = device->d3d->CreateBuffer(&bufferDesc, nullptr, d3d.GetAddressOf());
         assert(SUCCEEDED(hr));
-
-        // Synthetic address so buffer references can be tokenized if needed.
-        deviceAddress = reinterpret_cast<uint64_t>(this);
     }
 
     D3D11Buffer::~D3D11Buffer()
@@ -288,17 +362,16 @@ namespace plume
 
     void *D3D11Buffer::map(uint32_t subresource, const RenderRange *readRange)
     {
-        if (desc.Usage == D3D11_USAGE_DEFAULT)
+        if (heapType == RenderHeapType::UPLOAD)
+            return cpuData.data();
+
+        if (d3d == nullptr || desc.Usage == D3D11_USAGE_DEFAULT)
             return nullptr;
 
         if (persistentlyMapped && mappedMemory != nullptr)
             return mappedMemory;
 
         D3D11_MAPPED_SUBRESOURCE mapped = {};
-
-        // Upload buffers are sub-allocated per frame and fence-gated, so a
-        // persistent MAP_WRITE_DISCARD mapping is safe and replaces the D3D12
-        // upload heap behaviour.
         D3D11_MAP mapType = (desc.CPUAccessFlags & D3D11_CPU_ACCESS_WRITE) ? D3D11_MAP_WRITE_DISCARD : D3D11_MAP_READ;
 
         std::lock_guard lock(device->contextMutex);
@@ -307,13 +380,15 @@ namespace plume
             return nullptr;
 
         mappedMemory = mapped.pData;
-        persistentlyMapped = (mapType == D3D11_MAP_WRITE_DISCARD);
         return mappedMemory;
     }
 
     void D3D11Buffer::unmap(uint32_t subresource, const RenderRange *writtenRange)
     {
-        if (persistentlyMapped || mappedMemory == nullptr)
+        if (heapType == RenderHeapType::UPLOAD)
+            return;
+
+        if (persistentlyMapped || mappedMemory == nullptr || d3d == nullptr)
             return;
 
         std::lock_guard lock(device->contextMutex);
@@ -343,18 +418,12 @@ namespace plume
     // Textures
     // ---------------------------------------------------------------------
 
-    static UINT GetSubresourceCount(const RenderTextureDesc &desc)
-    {
-        UINT mipLevels = desc.mipLevels != 0 ? desc.mipLevels : 1;
-        UINT arraySize = desc.arraySize != 0 ? desc.arraySize : 1;
-        return mipLevels * arraySize;
-    }
-
-    D3D11Texture::D3D11Texture(D3D11Device *device, const RenderTextureDesc &desc)
+    D3D11Texture::D3D11Texture(D3D11Device *device, const RenderTextureDesc &inDesc)
         : device(device)
-        , desc(desc)
+        , desc(inDesc)
     {
-        DXGI_FORMAT format = ConvertFormat(desc.format);
+        DXGI_FORMAT resourceFormat = ConvertTextureResourceFormat(desc.format);
+        DXGI_FORMAT srvFormat = ConvertShaderResourceViewFormat(desc.format);
 
         D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
 
@@ -365,7 +434,7 @@ namespace plume
             textureDesc.Height = desc.height;
             textureDesc.Depth = desc.depth != 0 ? desc.depth : 1;
             textureDesc.MipLevels = desc.mipLevels != 0 ? desc.mipLevels : 0;
-            textureDesc.Format = format;
+            textureDesc.Format = resourceFormat;
             textureDesc.Usage = D3D11_USAGE_DEFAULT;
             textureDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
             if (desc.flags & RenderTextureFlag::RENDER_TARGET)
@@ -376,10 +445,17 @@ namespace plume
             Microsoft::WRL::ComPtr<ID3D11Texture3D> texture;
             HRESULT hr = device->d3d->CreateTexture3D(&textureDesc, nullptr, texture.GetAddressOf());
             assert(SUCCEEDED(hr));
+            if (texture != nullptr)
+            {
+                D3D11_TEXTURE3D_DESC actualDesc = {};
+                texture->GetDesc(&actualDesc);
+                this->desc.mipLevels = actualDesc.MipLevels;
+            }
             d3d = texture;
 
             srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE3D;
-            srvDesc.Texture3D.MipLevels = textureDesc.MipLevels;
+            srvDesc.Texture3D.MostDetailedMip = 0;
+            srvDesc.Texture3D.MipLevels = UINT(-1);
         }
         else if (desc.dimension == RenderTextureDimension::TEXTURE_1D)
         {
@@ -387,7 +463,7 @@ namespace plume
             textureDesc.Width = desc.width;
             textureDesc.MipLevels = desc.mipLevels != 0 ? desc.mipLevels : 0;
             textureDesc.ArraySize = desc.arraySize != 0 ? desc.arraySize : 1;
-            textureDesc.Format = format;
+            textureDesc.Format = resourceFormat;
             textureDesc.Usage = D3D11_USAGE_DEFAULT;
             textureDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
             if (desc.flags & RenderTextureFlag::RENDER_TARGET)
@@ -400,22 +476,41 @@ namespace plume
             Microsoft::WRL::ComPtr<ID3D11Texture1D> texture;
             HRESULT hr = device->d3d->CreateTexture1D(&textureDesc, nullptr, texture.GetAddressOf());
             assert(SUCCEEDED(hr));
+            if (texture != nullptr)
+            {
+                D3D11_TEXTURE1D_DESC actualDesc = {};
+                texture->GetDesc(&actualDesc);
+                this->desc.mipLevels = actualDesc.MipLevels;
+            }
             d3d = texture;
 
-            srvDesc.ViewDimension = textureDesc.ArraySize > 1 ? D3D11_SRV_DIMENSION_TEXTURE1DARRAY : D3D11_SRV_DIMENSION_TEXTURE1D;
-            srvDesc.Texture1D.MipLevels = textureDesc.MipLevels;
-            srvDesc.Texture1DArray.MipLevels = textureDesc.MipLevels;
-            srvDesc.Texture1DArray.ArraySize = textureDesc.ArraySize;
+            if (textureDesc.ArraySize > 1)
+            {
+                srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE1DARRAY;
+                srvDesc.Texture1DArray.MostDetailedMip = 0;
+                srvDesc.Texture1DArray.MipLevels = UINT(-1);
+                srvDesc.Texture1DArray.FirstArraySlice = 0;
+                srvDesc.Texture1DArray.ArraySize = textureDesc.ArraySize;
+            }
+            else
+            {
+                srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE1D;
+                srvDesc.Texture1D.MostDetailedMip = 0;
+                srvDesc.Texture1D.MipLevels = UINT(-1);
+            }
         }
         else
         {
+            UINT sampleCount = desc.multisampling.sampleCount != 0 ? desc.multisampling.sampleCount : 1;
+            bool isMultisampled = sampleCount > 1;
+
             D3D11_TEXTURE2D_DESC textureDesc = {};
             textureDesc.Width = desc.width;
             textureDesc.Height = desc.height;
-            textureDesc.MipLevels = desc.mipLevels != 0 ? desc.mipLevels : 0;
+            textureDesc.MipLevels = isMultisampled ? 1 : (desc.mipLevels != 0 ? desc.mipLevels : 0);
             textureDesc.ArraySize = desc.arraySize != 0 ? desc.arraySize : 1;
-            textureDesc.Format = format;
-            textureDesc.SampleDesc.Count = desc.multisampling.sampleCount != 0 ? desc.multisampling.sampleCount : 1;
+            textureDesc.Format = resourceFormat;
+            textureDesc.SampleDesc.Count = sampleCount;
             textureDesc.SampleDesc.Quality = 0;
             textureDesc.Usage = D3D11_USAGE_DEFAULT;
             textureDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
@@ -431,15 +526,21 @@ namespace plume
             Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
             HRESULT hr = device->d3d->CreateTexture2D(&textureDesc, nullptr, texture.GetAddressOf());
             assert(SUCCEEDED(hr));
+            if (texture != nullptr)
+            {
+                D3D11_TEXTURE2D_DESC actualDesc = {};
+                texture->GetDesc(&actualDesc);
+                this->desc.mipLevels = actualDesc.MipLevels;
+            }
             d3d = texture;
 
             bool isCube = (desc.flags & RenderTextureFlag::CUBE) != 0;
-            bool isMultisampled = textureDesc.SampleDesc.Count > 1;
 
             if (isCube)
             {
                 srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
-                srvDesc.TextureCube.MipLevels = textureDesc.MipLevels;
+                srvDesc.TextureCube.MostDetailedMip = 0;
+                srvDesc.TextureCube.MipLevels = UINT(-1);
             }
             else if (isMultisampled)
             {
@@ -448,19 +549,22 @@ namespace plume
             else if (textureDesc.ArraySize > 1)
             {
                 srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
-                srvDesc.Texture2DArray.MipLevels = textureDesc.MipLevels;
+                srvDesc.Texture2DArray.MostDetailedMip = 0;
+                srvDesc.Texture2DArray.MipLevels = UINT(-1);
+                srvDesc.Texture2DArray.FirstArraySlice = 0;
                 srvDesc.Texture2DArray.ArraySize = textureDesc.ArraySize;
             }
             else
             {
                 srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-                srvDesc.Texture2D.MipLevels = textureDesc.MipLevels;
+                srvDesc.Texture2D.MostDetailedMip = 0;
+                srvDesc.Texture2D.MipLevels = UINT(-1);
             }
         }
 
-        srvDesc.Format = format;
+        srvDesc.Format = srvFormat;
 
-        if (srvDesc.ViewDimension != D3D11_SRV_DIMENSION_UNKNOWN && !(desc.flags & RenderTextureFlag::DEPTH_TARGET))
+        if (d3d != nullptr && srvDesc.ViewDimension != D3D11_SRV_DIMENSION_UNKNOWN && srvDesc.Format != DXGI_FORMAT_UNKNOWN)
         {
             HRESULT hr = device->d3d->CreateShaderResourceView(d3d.Get(), &srvDesc, defaultSrv.GetAddressOf());
             assert(SUCCEEDED(hr));
@@ -472,8 +576,8 @@ namespace plume
         , d3d(resource)
         , desc(desc)
     {
-        // Back buffers do not need a shader resource view by default; views
-        // are created on demand (EnsureDefaultView) if the texture is sampled.
+        if (this->desc.mipLevels == 0)
+            this->desc.mipLevels = 1;
     }
 
     void D3D11Texture::EnsureDefaultView()
@@ -499,16 +603,25 @@ namespace plume
     std::unique_ptr<RenderTextureView> D3D11Texture::createTextureView(const RenderTextureViewDesc &viewDesc) const
     {
         auto view = std::make_unique<D3D11TextureView>();
+        view->resource = d3d.Get();
         view->dimension = viewDesc.dimension;
         view->width = desc.width;
         view->height = desc.height;
 
-        DXGI_FORMAT format = viewDesc.format != RenderFormat::UNKNOWN ? ConvertFormat(viewDesc.format) : ConvertFormat(desc.format);
+        if (d3d == nullptr)
+            return view;
+
+        RenderFormat effectiveFormat = viewDesc.format != RenderFormat::UNKNOWN ? viewDesc.format : desc.format;
+        DXGI_FORMAT srvFormat = ConvertShaderResourceViewFormat(effectiveFormat);
+        DXGI_FORMAT rtvFormat = ConvertRenderTargetViewFormat(effectiveFormat);
+        DXGI_FORMAT dsvFormat = ConvertDepthStencilViewFormat(effectiveFormat);
 
         UINT mipSlice = viewDesc.mipSlice;
-        UINT mipLevels = viewDesc.mipLevels == UINT32_MAX ? UINT(-1) : viewDesc.mipLevels;
+        UINT mipLevels = (viewDesc.mipLevels == 0 || viewDesc.mipLevels == UINT32_MAX) ? UINT(-1) : viewDesc.mipLevels;
         UINT arrayIndex = viewDesc.arrayIndex;
-        UINT arraySize = viewDesc.arraySize == UINT32_MAX ? UINT(-1) : viewDesc.arraySize;
+        UINT arraySize = (viewDesc.arraySize == 0 || viewDesc.arraySize == UINT32_MAX)
+            ? (desc.arraySize > arrayIndex ? (desc.arraySize - arrayIndex) : 1u)
+            : viewDesc.arraySize;
 
         // NOTE: component swizzles are not supported on D3D11 and are
         // approximated with the native format (experimental limitation).
@@ -519,7 +632,7 @@ namespace plume
         if (isDepth)
         {
             D3D11_DEPTH_STENCIL_VIEW_DESC dsvDesc = {};
-            dsvDesc.Format = format;
+            dsvDesc.Format = dsvFormat;
 
             if (desc.multisampling.sampleCount > 1)
             {
@@ -533,66 +646,19 @@ namespace plume
 
             device->d3d->CreateDepthStencilView(d3d.Get(), &dsvDesc, view->dsv.GetAddressOf());
 
-            // Depth textures are still sampled (e.g. depth copy shaders).
-            if (format == DXGI_FORMAT_D32_FLOAT)
+            dsvDesc.Flags = D3D11_DSV_READ_ONLY_DEPTH;
+            if (dsvFormat == DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
+                dsvDesc.Flags |= D3D11_DSV_READ_ONLY_STENCIL;
+            device->d3d->CreateDepthStencilView(d3d.Get(), &dsvDesc, view->readOnlyDsv.GetAddressOf());
+
+            // Depth textures are also sampled (e.g. MSAA depth resolve & depth copy shaders).
+            if (srvFormat != DXGI_FORMAT_UNKNOWN)
             {
                 D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-                srvDesc.Format = DXGI_FORMAT_R32_FLOAT;
-                srvDesc.ViewDimension = desc.multisampling.sampleCount > 1 ? D3D11_SRV_DIMENSION_TEXTURE2DMS : D3D11_SRV_DIMENSION_TEXTURE2D;
-                srvDesc.Texture2D.MipLevels = mipLevels;
-                device->d3d->CreateShaderResourceView(d3d.Get(), &srvDesc, view->srv.GetAddressOf());
-            }
-        }
-        else
-        {
-            D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-            srvDesc.Format = format;
-
-            // D3D11 SRV descriptors select the first mip with MostDetailedMip
-            // (there is no MipSlice member on D3D11_*_SRV).
-            switch (viewDesc.dimension)
-            {
-            case RenderTextureViewDimension::TEXTURE_3D:
-                srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE3D;
-                srvDesc.Texture3D.MostDetailedMip = mipSlice;
-                srvDesc.Texture3D.MipLevels = mipLevels;
-                break;
-
-            case RenderTextureViewDimension::TEXTURE_CUBE:
-                srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
-                srvDesc.TextureCube.MostDetailedMip = mipSlice;
-                srvDesc.TextureCube.MipLevels = mipLevels;
-                break;
-
-            case RenderTextureViewDimension::TEXTURE_1D:
-                if (desc.arraySize > 1)
-                {
-                    srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE1DARRAY;
-                    srvDesc.Texture1DArray.MostDetailedMip = mipSlice;
-                    srvDesc.Texture1DArray.MipLevels = mipLevels;
-                    srvDesc.Texture1DArray.FirstArraySlice = arrayIndex;
-                    srvDesc.Texture1DArray.ArraySize = arraySize;
-                }
-                else
-                {
-                    srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE1D;
-                    srvDesc.Texture1D.MostDetailedMip = mipSlice;
-                    srvDesc.Texture1D.MipLevels = mipLevels;
-                }
-                break;
-
-            default:
+                srvDesc.Format = srvFormat;
                 if (desc.multisampling.sampleCount > 1)
                 {
                     srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
-                }
-                else if (desc.arraySize > 1)
-                {
-                    srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
-                    srvDesc.Texture2DArray.MostDetailedMip = mipSlice;
-                    srvDesc.Texture2DArray.MipLevels = mipLevels;
-                    srvDesc.Texture2DArray.FirstArraySlice = arrayIndex;
-                    srvDesc.Texture2DArray.ArraySize = arraySize;
                 }
                 else
                 {
@@ -600,25 +666,114 @@ namespace plume
                     srvDesc.Texture2D.MostDetailedMip = mipSlice;
                     srvDesc.Texture2D.MipLevels = mipLevels;
                 }
-                break;
+                device->d3d->CreateShaderResourceView(d3d.Get(), &srvDesc, view->srv.GetAddressOf());
+            }
+        }
+        else
+        {
+            bool createSrv = true;
+            // Back buffers created with DXGI_USAGE_RENDER_TARGET_OUTPUT only
+            // do not always carry D3D11_BIND_SHADER_RESOURCE.
+            if (desc.dimension == RenderTextureDimension::TEXTURE_2D)
+            {
+                Microsoft::WRL::ComPtr<ID3D11Texture2D> tex2D;
+                if (SUCCEEDED(d3d.As(&tex2D)))
+                {
+                    D3D11_TEXTURE2D_DESC tex2DDesc = {};
+                    tex2D->GetDesc(&tex2DDesc);
+                    createSrv = (tex2DDesc.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0;
+                }
             }
 
-            device->d3d->CreateShaderResourceView(d3d.Get(), &srvDesc, view->srv.GetAddressOf());
+            if (createSrv && srvFormat != DXGI_FORMAT_UNKNOWN)
+            {
+                D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
+                srvDesc.Format = srvFormat;
+
+                switch (viewDesc.dimension)
+                {
+                case RenderTextureViewDimension::TEXTURE_3D:
+                    srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE3D;
+                    srvDesc.Texture3D.MostDetailedMip = mipSlice;
+                    srvDesc.Texture3D.MipLevels = mipLevels;
+                    break;
+
+                case RenderTextureViewDimension::TEXTURE_CUBE:
+                    srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
+                    srvDesc.TextureCube.MostDetailedMip = mipSlice;
+                    srvDesc.TextureCube.MipLevels = mipLevels;
+                    break;
+
+                case RenderTextureViewDimension::TEXTURE_1D:
+                    if (desc.arraySize > 1)
+                    {
+                        srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE1DARRAY;
+                        srvDesc.Texture1DArray.MostDetailedMip = mipSlice;
+                        srvDesc.Texture1DArray.MipLevels = mipLevels;
+                        srvDesc.Texture1DArray.FirstArraySlice = arrayIndex;
+                        srvDesc.Texture1DArray.ArraySize = arraySize;
+                    }
+                    else
+                    {
+                        srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE1D;
+                        srvDesc.Texture1D.MostDetailedMip = mipSlice;
+                        srvDesc.Texture1D.MipLevels = mipLevels;
+                    }
+                    break;
+
+                default:
+                    if (desc.multisampling.sampleCount > 1)
+                    {
+                        srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
+                    }
+                    else if (desc.arraySize > 1)
+                    {
+                        srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+                        srvDesc.Texture2DArray.MostDetailedMip = mipSlice;
+                        srvDesc.Texture2DArray.MipLevels = mipLevels;
+                        srvDesc.Texture2DArray.FirstArraySlice = arrayIndex;
+                        srvDesc.Texture2DArray.ArraySize = arraySize;
+                    }
+                    else
+                    {
+                        srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                        srvDesc.Texture2D.MostDetailedMip = mipSlice;
+                        srvDesc.Texture2D.MipLevels = mipLevels;
+                    }
+                    break;
+                }
+
+                device->d3d->CreateShaderResourceView(d3d.Get(), &srvDesc, view->srv.GetAddressOf());
+            }
         }
 
         if (desc.flags & RenderTextureFlag::RENDER_TARGET)
         {
             D3D11_RENDER_TARGET_VIEW_DESC rtvDesc = {};
-            rtvDesc.Format = format;
-            rtvDesc.ViewDimension = desc.multisampling.sampleCount > 1 ? D3D11_RTV_DIMENSION_TEXTURE2DMS : D3D11_RTV_DIMENSION_TEXTURE2D;
-            rtvDesc.Texture2D.MipSlice = mipSlice;
+            rtvDesc.Format = rtvFormat;
+            if (desc.multisampling.sampleCount > 1)
+            {
+                rtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DMS;
+            }
+            else if (desc.arraySize > 1)
+            {
+                rtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
+                rtvDesc.Texture2DArray.MipSlice = mipSlice;
+                rtvDesc.Texture2DArray.FirstArraySlice = arrayIndex;
+                rtvDesc.Texture2DArray.ArraySize = arraySize;
+            }
+            else
+            {
+                rtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+                rtvDesc.Texture2D.MipSlice = mipSlice;
+            }
             device->d3d->CreateRenderTargetView(d3d.Get(), &rtvDesc, view->rtv.GetAddressOf());
         }
 
         if (desc.flags & RenderTextureFlag::UNORDERED_ACCESS)
         {
             D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc = {};
-            uavDesc.Format = format;
+            uavDesc.Format = rtvFormat;
             uavDesc.ViewDimension = desc.dimension == RenderTextureDimension::TEXTURE_3D ? D3D11_UAV_DIMENSION_TEXTURE3D : D3D11_UAV_DIMENSION_TEXTURE2D;
             uavDesc.Texture2D.MipSlice = mipSlice;
             device->d3d->CreateUnorderedAccessView(d3d.Get(), &uavDesc, view->uav.GetAddressOf());
@@ -653,6 +808,8 @@ namespace plume
         {
             ranges.push_back(desc.descriptorRanges[i]);
             slotCount += desc.descriptorRanges[i].count;
+            if (desc.descriptorRanges[i].type == RenderDescriptorRangeType::SAMPLER)
+                isSamplerSet = true;
         }
 
         if (desc.lastRangeIsBoundless && desc.boundlessRangeSize > slotCount)
@@ -762,9 +919,20 @@ namespace plume
 
     void D3D11CommandList::begin()
     {
-        // Command recording is forwarded to the immediate context in
-        // submission order; there is nothing to begin.
         recording = true;
+        boundPipeline = nullptr;
+        boundPipelineLayout = nullptr;
+        memset(boundDescriptorSets, 0, sizeof(boundDescriptorSets));
+        boundDescriptorSetCount = 0;
+        for (auto &root : boundRootDescriptors)
+            root = {};
+        for (auto &push : boundPushConstants)
+            push = {};
+        boundFramebuffer = nullptr;
+        boundViewportCount = 0;
+        boundScissorCount = 0;
+        depthBiasDirty = false;
+        dynamicRasterizerState.Reset();
     }
 
     void D3D11CommandList::end()
@@ -803,10 +971,26 @@ namespace plume
                 context->OMSetDepthStencilState(pipeline->depthStencilState.Get(), 0);
 
             device->appliedPipeline = pipeline;
-            device->appliedRasterizerState = nullptr; // Rasterizer may be depth bias overridden.
+            device->appliedRasterizerState = nullptr;
         }
 
-        if (device->appliedRasterizerState != pipeline->rasterizerState.Get() && !depthBiasDirty)
+        if (depthBiasDirty && pipeline->rasterizerState != nullptr)
+        {
+            D3D11_RASTERIZER_DESC rsDesc = {};
+            pipeline->rasterizerState->GetDesc(&rsDesc);
+            rsDesc.DepthBias = INT(depthBias);
+            rsDesc.DepthBiasClamp = depthBiasClamp;
+            rsDesc.SlopeScaledDepthBias = slopeScaledDepthBias;
+
+            dynamicRasterizerState.Reset();
+            if (SUCCEEDED(device->d3d->CreateRasterizerState(&rsDesc, dynamicRasterizerState.GetAddressOf())))
+            {
+                context->RSSetState(dynamicRasterizerState.Get());
+                device->appliedRasterizerState = dynamicRasterizerState.Get();
+            }
+            depthBiasDirty = false;
+        }
+        else if (device->appliedRasterizerState != pipeline->rasterizerState.Get())
         {
             context->RSSetState(pipeline->rasterizerState.Get());
             device->appliedRasterizerState = pipeline->rasterizerState.Get();
@@ -818,7 +1002,9 @@ namespace plume
         auto context = device->immediateContext.Get();
 
         // Descriptor sets are mapped to the flattened register windows:
-        // set 0/1/2 -> texture windows t0/t16/t32, set 3 -> samplers s0..s15.
+        // texture sets at setIndex 0/1/2 -> t0/t16/t32, and sampler sets
+        // (detected via isSamplerSet regardless of setIndex, e.g. ImGui at 1
+        // or guest shaders at 3) -> s0..s15.
         for (uint32_t setIndex = 0; setIndex < boundDescriptorSetCount; setIndex++)
         {
             const D3D11DescriptorSet *set = boundDescriptorSets[setIndex];
@@ -826,15 +1012,44 @@ namespace plume
                 continue;
 
             uint64_t currentVersion = set->version.load(std::memory_order_relaxed);
-            if (device->appliedDescriptorSetVersions[setIndex] == currentVersion && device->appliedDescriptorSets[setIndex] == set)
-                continue;
 
-            device->appliedDescriptorSetVersions[setIndex] = currentVersion;
-            device->appliedDescriptorSets[setIndex] = set;
-
-            if (setIndex < D3D11_TEXTURE_WINDOW_COUNT)
+            if (set->isSamplerSet)
             {
+                if (device->appliedSamplerSet == set && device->appliedSamplerSetVersion == currentVersion)
+                    continue;
+
+                device->appliedSamplerSet = set;
+                device->appliedSamplerSetVersion = currentVersion;
+
+                ID3D11SamplerState *samplers[D3D11_MAX_SAMPLER_SLOTS];
+                for (uint32_t slot = 0; slot < D3D11_MAX_SAMPLER_SLOTS; slot++)
+                {
+                    ID3D11SamplerState *sampler = device->GetDummySampler();
+                    if (slot < set->slots.size() && set->slots[slot].sampler != nullptr)
+                        sampler = const_cast<D3D11Sampler *>(set->slots[slot].sampler)->d3d.Get();
+                    samplers[slot] = sampler;
+                }
+
+                if (compute)
+                {
+                    context->CSSetSamplers(0, D3D11_MAX_SAMPLER_SLOTS, samplers);
+                }
+                else
+                {
+                    context->VSSetSamplers(0, D3D11_MAX_SAMPLER_SLOTS, samplers);
+                    context->PSSetSamplers(0, D3D11_MAX_SAMPLER_SLOTS, samplers);
+                }
+            }
+            else if (setIndex < D3D11_TEXTURE_WINDOW_COUNT)
+            {
+                if (device->appliedDescriptorSetVersions[setIndex] == currentVersion && device->appliedDescriptorSets[setIndex] == set)
+                    continue;
+
+                device->appliedDescriptorSetVersions[setIndex] = currentVersion;
+                device->appliedDescriptorSets[setIndex] = set;
+
                 uint32_t baseRegister = setIndex * D3D11_TEXTURE_WINDOW_STRIDE;
+                ID3D11ShaderResourceView *srvs[D3D11_MAX_TEXTURE_SLOTS];
 
                 for (uint32_t slot = 0; slot < D3D11_MAX_TEXTURE_SLOTS; slot++)
                 {
@@ -848,7 +1063,6 @@ namespace plume
                             const D3D11TextureView *view = slotData.textureView;
                             if (view == nullptr)
                             {
-                                // Fall back to the texture's full resource view.
                                 const_cast<D3D11Texture *>(slotData.texture)->EnsureDefaultView();
                                 if (slotData.texture->defaultSrv != nullptr)
                                     srv = slotData.texture->defaultSrv.Get();
@@ -860,8 +1074,6 @@ namespace plume
                         }
                         else if (slotData.buffer != nullptr && slotData.buffer->d3d != nullptr)
                         {
-                            // Structured/formatted buffers share the texture
-                            // windows in this emulation (set 0 only).
                             if (setIndex == D3D11_TEXTURE_WINDOW_2D)
                             {
                                 device->EnsureBufferSrv(slotData);
@@ -871,81 +1083,84 @@ namespace plume
                         }
                     }
 
-                    if (compute)
-                    {
-                        context->CSSetShaderResources(baseRegister + slot, 1, &srv);
-                    }
-                    else
-                    {
-                        context->VSSetShaderResources(baseRegister + slot, 1, &srv);
-                        context->PSSetShaderResources(baseRegister + slot, 1, &srv);
-                    }
+                    srvs[slot] = srv;
                 }
-            }
-            else if (setIndex == 3)
-            {
-                for (uint32_t slot = 0; slot < D3D11_MAX_SAMPLER_SLOTS; slot++)
+
+                if (compute)
                 {
-                    ID3D11SamplerState *sampler = device->GetDummySampler();
-
-                    if (slot < set->slots.size() && set->slots[slot].sampler != nullptr)
-                        sampler = const_cast<D3D11Sampler *>(set->slots[slot].sampler)->d3d.Get();
-
-                    if (compute)
-                        context->CSSetSamplers(slot, 1, &sampler);
-                    else
-                    {
-                        context->VSSetSamplers(slot, 1, &sampler);
-                        context->PSSetSamplers(slot, 1, &sampler);
-                    }
+                    context->CSSetShaderResources(baseRegister, D3D11_MAX_TEXTURE_SLOTS, srvs);
+                }
+                else
+                {
+                    context->VSSetShaderResources(baseRegister, D3D11_MAX_TEXTURE_SLOTS, srvs);
+                    context->PSSetShaderResources(baseRegister, D3D11_MAX_TEXTURE_SLOTS, srvs);
                 }
             }
         }
 
-        // Root descriptors replace the D3D12 raw-address constant buffers.
-        // The partial-buffer binding entry points only exist on
-        // ID3D11DeviceContext1, so they are issued through that interface.
-        ID3D11DeviceContext1 *context1 = device->immediateContext1.Get();
-
-        for (uint32_t rootIndex = 0; context1 != nullptr && rootIndex < 4; rootIndex++)
+        // Root descriptors replace D3D12 raw-address constant buffers using
+        // dedicated 4 KB dynamic constant buffers compatible with all D3D11.0+
+        // drivers without *SetConstantBuffers1 alignment/usage hazards.
+        for (uint32_t rootIndex = 0; rootIndex < 4; rootIndex++)
         {
-            const auto &rootBinding = boundRootDescriptors[rootIndex];
-            if (!rootBinding.valid || rootBinding.reference.ref == nullptr)
+            auto &rootBinding = boundRootDescriptors[rootIndex];
+            if (!rootBinding.valid || !rootBinding.dirty || rootBinding.reference.ref == nullptr)
                 continue;
 
             const auto *buffer = static_cast<const D3D11Buffer *>(rootBinding.reference.ref);
-            if (buffer->d3d == nullptr || rootBinding.reference.offset >= buffer->size)
-                continue;
+            ID3D11Buffer *cb = nullptr;
 
-            ID3D11Buffer *cb = buffer->d3d.Get();
-            UINT firstConstant = UINT(rootBinding.reference.offset / 16);
-            UINT numConstants = UINT((buffer->size - rootBinding.reference.offset + 15) / 16);
-
-            switch (rootIndex)
+            if (!buffer->cpuData.empty() && rootBinding.reference.offset < buffer->cpuData.size())
             {
-            case D3D11_REGISTER_VERTEX_CONSTANTS:
-                context1->VSSetConstantBuffers1(0, 1, &cb, &firstConstant, &numConstants);
-                break;
-
-            case D3D11_REGISTER_PIXEL_CONSTANTS:
-                context1->PSSetConstantBuffers1(1, 1, &cb, &firstConstant, &numConstants);
-                break;
-
-            case D3D11_REGISTER_SHARED_CONSTANTS:
-                context1->VSSetConstantBuffers1(2, 1, &cb, &firstConstant, &numConstants);
-                context1->PSSetConstantBuffers1(2, 1, &cb, &firstConstant, &numConstants);
-                break;
-
-            default:
-                break;
+                cb = device->EnsureRootConstantBuffer(rootIndex);
+                if (cb != nullptr)
+                {
+                    D3D11_MAPPED_SUBRESOURCE mapped = {};
+                    if (SUCCEEDED(context->Map(cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+                    {
+                        size_t available = std::min<size_t>(buffer->cpuData.size() - size_t(rootBinding.reference.offset), 4096u);
+                        memcpy(mapped.pData, buffer->cpuData.data() + rootBinding.reference.offset, available);
+                        if (available < 4096u)
+                            memset(static_cast<uint8_t *>(mapped.pData) + available, 0, 4096u - available);
+                        context->Unmap(cb, 0);
+                    }
+                }
             }
+            else if (buffer->d3d != nullptr && rootBinding.reference.offset == 0)
+            {
+                cb = buffer->d3d.Get();
+            }
+
+            if (cb != nullptr)
+            {
+                switch (rootIndex)
+                {
+                case D3D11_REGISTER_VERTEX_CONSTANTS:
+                    context->VSSetConstantBuffers(0, 1, &cb);
+                    break;
+
+                case D3D11_REGISTER_PIXEL_CONSTANTS:
+                    context->PSSetConstantBuffers(1, 1, &cb);
+                    break;
+
+                case D3D11_REGISTER_SHARED_CONSTANTS:
+                    context->VSSetConstantBuffers(2, 1, &cb);
+                    context->PSSetConstantBuffers(2, 1, &cb);
+                    break;
+
+                default:
+                    break;
+                }
+            }
+
+            rootBinding.dirty = false;
         }
 
         // Push constants are emulated with a small dynamic constant buffer
         // bound to the register the pipeline layout requests.
         for (uint32_t rangeIndex = 0; rangeIndex < 4; rangeIndex++)
         {
-            const auto &pushState = boundPushConstants[rangeIndex];
+            auto &pushState = boundPushConstants[rangeIndex];
             if (!pushState.dirty || boundPipelineLayout == nullptr || rangeIndex >= boundPipelineLayout->pushConstantRanges.size())
                 continue;
 
@@ -971,6 +1186,11 @@ namespace plume
                 context->CSSetConstantBuffers(registerIndex, 1, &cb);
             if (range.stageFlags & RenderShaderStageFlag::GEOMETRY)
                 context->GSSetConstantBuffers(registerIndex, 1, &cb);
+
+            pushState.dirty = false;
+
+            if (registerIndex < 4 && boundRootDescriptors[registerIndex].valid)
+                boundRootDescriptors[registerIndex].dirty = true;
         }
     }
 
@@ -1024,8 +1244,6 @@ namespace plume
         {
             auto &pushState = boundPushConstants[rangeIndex];
 
-            // A size of zero means the whole push constant range (matching the
-            // other plume backends).
             if (size == 0)
             {
                 size = uint32_t(sizeof(pushState.data)) - offset;
@@ -1061,8 +1279,6 @@ namespace plume
         {
             auto &pushState = boundPushConstants[rangeIndex];
 
-            // A size of zero means the whole push constant range (matching the
-            // other plume backends).
             if (size == 0)
             {
                 size = uint32_t(sizeof(pushState.data)) - offset;
@@ -1093,6 +1309,7 @@ namespace plume
         {
             boundRootDescriptors[rootDescriptorIndex].reference = bufferReference;
             boundRootDescriptors[rootDescriptorIndex].valid = true;
+            boundRootDescriptors[rootDescriptorIndex].dirty = true;
         }
     }
 
@@ -1118,8 +1335,24 @@ namespace plume
             return;
         }
 
-        const auto *buffer = static_cast<const D3D11Buffer *>(view->buffer.ref);
-        device->immediateContext->IASetIndexBuffer(buffer->d3d.Get(), ConvertFormat(view->format), UINT(view->buffer.offset));
+        const auto *srcBuffer = static_cast<const D3D11Buffer *>(view->buffer.ref);
+        DXGI_FORMAT format = ConvertFormat(view->format);
+
+        if (!srcBuffer->cpuData.empty())
+        {
+            if (view->buffer.offset >= srcBuffer->cpuData.size())
+                return;
+
+            uint64_t byteSize = view->size != 0
+                ? std::min<uint64_t>(view->size, srcBuffer->cpuData.size() - view->buffer.offset)
+                : (srcBuffer->cpuData.size() - view->buffer.offset);
+
+            ID3D11Buffer *ib = device->UploadDynamicIndexSlice(srcBuffer->cpuData.data() + view->buffer.offset, byteSize);
+            device->immediateContext->IASetIndexBuffer(ib, format, 0);
+            return;
+        }
+
+        device->immediateContext->IASetIndexBuffer(srcBuffer->d3d.Get(), format, UINT(view->buffer.offset));
     }
 
     void D3D11CommandList::setVertexBuffers(uint32_t startSlot, const RenderVertexBufferView *views, uint32_t viewCount, const RenderInputSlot *inputSlots)
@@ -1128,17 +1361,36 @@ namespace plume
 
         for (uint32_t i = 0; i < viewCount; i++)
         {
-            ID3D11Buffer *buffer = nullptr;
+            uint32_t slot = startSlot + i;
+            if (slot >= 16)
+                break;
+
+            ID3D11Buffer *d3dBuffer = nullptr;
             UINT stride = inputSlots != nullptr ? inputSlots[i].stride : 0;
             UINT offset = 0;
 
             if (views[i].buffer.ref != nullptr)
             {
-                buffer = static_cast<const D3D11Buffer *>(views[i].buffer.ref)->d3d.Get();
-                offset = UINT(views[i].buffer.offset);
+                const auto *srcBuffer = static_cast<const D3D11Buffer *>(views[i].buffer.ref);
+                if (!srcBuffer->cpuData.empty())
+                {
+                    if (views[i].buffer.offset < srcBuffer->cpuData.size())
+                    {
+                        uint64_t byteSize = views[i].size != 0
+                            ? std::min<uint64_t>(views[i].size, srcBuffer->cpuData.size() - views[i].buffer.offset)
+                            : (srcBuffer->cpuData.size() - views[i].buffer.offset);
+                        d3dBuffer = device->UploadDynamicVertexSlice(slot, srcBuffer->cpuData.data() + views[i].buffer.offset, byteSize);
+                        offset = 0;
+                    }
+                }
+                else
+                {
+                    d3dBuffer = srcBuffer->d3d.Get();
+                    offset = UINT(views[i].buffer.offset);
+                }
             }
 
-            device->immediateContext->IASetVertexBuffers(startSlot + i, 1, &buffer, &stride, &offset);
+            device->immediateContext->IASetVertexBuffers(slot, 1, &d3dBuffer, &stride, &offset);
         }
     }
 
@@ -1184,10 +1436,14 @@ namespace plume
 
         boundFramebuffer = static_cast<const D3D11Framebuffer *>(framebuffer);
 
+        // Force texture windows to re-bind before the next draw in case D3D11
+        // automatically unbinds an SRV that aliases a newly bound RTV/DSV.
+        for (uint32_t w = 0; w < D3D11_TEXTURE_WINDOW_COUNT; w++)
+            device->appliedDescriptorSetVersions[w] = 0;
+
         if (boundFramebuffer == nullptr)
         {
-            ID3D11RenderTargetView *rtv = nullptr;
-            device->immediateContext->OMSetRenderTargets(1, &rtv, nullptr);
+            device->immediateContext->OMSetRenderTargets(0, nullptr, nullptr);
             return;
         }
 
@@ -1202,17 +1458,19 @@ namespace plume
         }
 
         ID3D11DepthStencilView *dsv = nullptr;
-        if (boundFramebuffer->depthAttachmentView != nullptr && !boundFramebuffer->depthAttachmentReadOnly)
-            dsv = boundFramebuffer->depthAttachmentView->dsv.Get();
+        if (boundFramebuffer->depthAttachmentView != nullptr)
+        {
+            if (boundFramebuffer->depthAttachmentReadOnly && boundFramebuffer->depthAttachmentView->readOnlyDsv != nullptr)
+                dsv = boundFramebuffer->depthAttachmentView->readOnlyDsv.Get();
+            else
+                dsv = boundFramebuffer->depthAttachmentView->dsv.Get();
+        }
 
         device->immediateContext->OMSetRenderTargets(rtvCount, rtvs, dsv);
     }
 
     void D3D11CommandList::setDepthBias(float depthBias, float depthBiasClamp, float slopeScaledDepthBias)
     {
-        // D3D11 bakes depth bias into rasterizer states. The renderer only
-        // issues this call when dynamic depth bias is advertised, which this
-        // backend does not; keep the values for a state override anyway.
         this->depthBias = depthBias;
         this->depthBiasClamp = depthBiasClamp;
         this->slopeScaledDepthBias = slopeScaledDepthBias;
@@ -1257,11 +1515,38 @@ namespace plume
     {
         std::lock_guard lock(device->contextMutex);
 
-        if (dstBuffer.ref == nullptr || srcBuffer.ref == nullptr)
+        if (dstBuffer.ref == nullptr || srcBuffer.ref == nullptr || size == 0)
             return;
 
         const auto *dst = static_cast<const D3D11Buffer *>(dstBuffer.ref);
         const auto *src = static_cast<const D3D11Buffer *>(srcBuffer.ref);
+
+        if (!src->cpuData.empty() && dst->d3d != nullptr)
+        {
+            if (srcBuffer.offset + size > src->cpuData.size())
+                return;
+
+            D3D11_BOX dstBox = {};
+            dstBox.left = UINT(dstBuffer.offset);
+            dstBox.right = UINT(dstBuffer.offset + size);
+            dstBox.top = 0;
+            dstBox.bottom = 1;
+            dstBox.front = 0;
+            dstBox.back = 1;
+
+            device->immediateContext->UpdateSubresource(dst->d3d.Get(), 0, &dstBox, src->cpuData.data() + srcBuffer.offset, 0, 0);
+            return;
+        }
+
+        if (!src->cpuData.empty() && !dst->cpuData.empty())
+        {
+            if (srcBuffer.offset + size <= src->cpuData.size() && dstBuffer.offset + size <= dst->cpuData.size())
+                memcpy(const_cast<uint8_t *>(dst->cpuData.data()) + dstBuffer.offset, src->cpuData.data() + srcBuffer.offset, size_t(size));
+            return;
+        }
+
+        if (dst->d3d == nullptr || src->d3d == nullptr)
+            return;
 
         D3D11_BOX srcBox = {};
         srcBox.left = UINT(srcBuffer.offset);
@@ -1272,6 +1557,72 @@ namespace plume
         srcBox.back = 1;
 
         device->immediateContext->CopySubresourceRegion(dst->d3d.Get(), 0, UINT(dstBuffer.offset), 0, 0, src->d3d.Get(), 0, &srcBox);
+    }
+
+    static bool IsBlockCompressedFormat(RenderFormat format, UINT &outBlockBytes)
+    {
+        switch (format)
+        {
+        case RenderFormat::BC1_TYPELESS:
+        case RenderFormat::BC1_UNORM:
+        case RenderFormat::BC1_UNORM_SRGB:
+        case RenderFormat::BC4_TYPELESS:
+        case RenderFormat::BC4_UNORM:
+        case RenderFormat::BC4_SNORM:
+            outBlockBytes = 8;
+            return true;
+
+        case RenderFormat::BC2_TYPELESS:
+        case RenderFormat::BC2_UNORM:
+        case RenderFormat::BC2_UNORM_SRGB:
+        case RenderFormat::BC3_TYPELESS:
+        case RenderFormat::BC3_UNORM:
+        case RenderFormat::BC3_UNORM_SRGB:
+        case RenderFormat::BC5_TYPELESS:
+        case RenderFormat::BC5_UNORM:
+        case RenderFormat::BC5_SNORM:
+        case RenderFormat::BC6H_TYPELESS:
+        case RenderFormat::BC6H_UF16:
+        case RenderFormat::BC6H_SF16:
+        case RenderFormat::BC7_TYPELESS:
+        case RenderFormat::BC7_UNORM:
+        case RenderFormat::BC7_UNORM_SRGB:
+            outBlockBytes = 16;
+            return true;
+
+        default:
+            outBlockBytes = 0;
+            return false;
+        }
+    }
+
+    static void ComputePlacedFootprintPitches(const RenderTextureCopyLocation &location, RenderFormat fallbackFormat,
+        UINT &outRowPitch, UINT &outDepthPitch, UINT &outBoxWidth, UINT &outBoxHeight)
+    {
+        const auto &footprint = location.placedFootprint;
+        RenderFormat fmt = footprint.format != RenderFormat::UNKNOWN ? footprint.format : fallbackFormat;
+        UINT width = std::max<UINT>(1u, footprint.width);
+        UINT height = std::max<UINT>(1u, footprint.height);
+        UINT rowTexels = footprint.rowWidth != 0 ? footprint.rowWidth : width;
+
+        UINT blockBytes = 0;
+        if (IsBlockCompressedFormat(fmt, blockBytes))
+        {
+            UINT blocksWide = std::max<UINT>(1u, (rowTexels + 3u) / 4u);
+            UINT blocksHigh = std::max<UINT>(1u, (height + 3u) / 4u);
+            outRowPitch = blocksWide * blockBytes;
+            outDepthPitch = outRowPitch * blocksHigh;
+            outBoxWidth = std::max<UINT>(4u, (width + 3u) & ~3u);
+            outBoxHeight = std::max<UINT>(4u, (height + 3u) & ~3u);
+        }
+        else
+        {
+            UINT bpp = std::max<UINT>(1u, RenderFormatSize(fmt));
+            outRowPitch = rowTexels * bpp;
+            outDepthPitch = outRowPitch * height;
+            outBoxWidth = width;
+            outBoxHeight = height;
+        }
     }
 
     void D3D11CommandList::copyTextureRegion(const RenderTextureCopyLocation &dstLocation, const RenderTextureCopyLocation &srcLocation, uint32_t dstX, uint32_t dstY, uint32_t dstZ, const RenderBox *srcBox)
@@ -1287,40 +1638,62 @@ namespace plume
             const auto *srcBuffer = static_cast<const D3D11Buffer *>(srcLocation.buffer);
             const auto *dstTexture = static_cast<const D3D11Texture *>(dstLocation.texture);
 
-            if (srcBuffer == nullptr || srcBuffer->mappedMemory == nullptr)
+            if (srcBuffer == nullptr || dstTexture == nullptr || dstTexture->d3d == nullptr)
+                return;
+
+            const uint8_t *basePtr = !srcBuffer->cpuData.empty()
+                ? srcBuffer->cpuData.data()
+                : reinterpret_cast<const uint8_t *>(srcBuffer->mappedMemory);
+            if (basePtr == nullptr)
                 return;
 
             const auto &footprint = srcLocation.placedFootprint;
-            DXGI_FORMAT format = ConvertFormat(footprint.format);
+            UINT sourceRowPitch = 0;
+            UINT sourceDepthPitch = 0;
+            UINT boxWidth = 0;
+            UINT boxHeight = 0;
+            ComputePlacedFootprintPitches(srcLocation, dstTexture->desc.format, sourceRowPitch, sourceDepthPitch, boxWidth, boxHeight);
+
+            UINT mipLevels = std::max<UINT>(1u, dstTexture->desc.mipLevels);
+            UINT subresource = D3D11CalcSubresource(dstLocation.subresource.mipLevel, dstLocation.subresource.arrayIndex, mipLevels);
+
+            UINT mipWidth = std::max<UINT>(1u, dstTexture->desc.width >> dstLocation.subresource.mipLevel);
+            UINT mipHeight = std::max<UINT>(1u, dstTexture->desc.height >> dstLocation.subresource.mipLevel);
+            UINT mipDepth = dstTexture->desc.dimension == RenderTextureDimension::TEXTURE_3D
+                ? std::max<UINT>(1u, dstTexture->desc.depth >> dstLocation.subresource.mipLevel)
+                : 1u;
+            UINT copyDepth = footprint.depth != 0 ? footprint.depth : 1u;
+
+            bool isFullSubresource = (dstX == 0 && dstY == 0 && dstZ == 0 &&
+                footprint.width >= mipWidth && footprint.height >= mipHeight && copyDepth >= mipDepth);
 
             D3D11_BOX box = {};
-            box.left = 0;
-            box.top = 0;
-            box.front = 0;
-            box.right = footprint.width;
-            box.bottom = footprint.height;
-            box.back = footprint.depth != 0 ? footprint.depth : 1;
+            box.left = dstX;
+            box.top = dstY;
+            box.front = dstZ;
+            box.right = dstX + boxWidth;
+            box.bottom = dstY + boxHeight;
+            box.back = dstZ + copyDepth;
 
-            const uint8_t *sourceData = reinterpret_cast<const uint8_t *>(srcBuffer->mappedMemory) + footprint.offset;
-            UINT sourceRowPitch = footprint.rowWidth != 0 ? footprint.rowWidth : footprint.width * (RenderFormatSize(footprint.format));
-            UINT sourceDepthPitch = sourceRowPitch * footprint.height;
-
-            context->UpdateSubresource(dstTexture->d3d.Get(),
-                dstLocation.subresource.mipLevel * std::max(dstTexture->desc.arraySize, 1u) + dstLocation.subresource.arrayIndex,
-                dstX != 0 || dstY != 0 || dstZ != 0 ? &box : nullptr,
+            const uint8_t *sourceData = basePtr + footprint.offset;
+            context->UpdateSubresource(dstTexture->d3d.Get(), subresource,
+                isFullSubresource ? nullptr : &box,
                 sourceData, sourceRowPitch, sourceDepthPitch);
             return;
         }
 
         if (dstLocation.type == RenderTextureCopyType::PLACED_FOOTPRINT && srcLocation.texture != nullptr)
         {
-            // Texture -> buffer readback. GPU copies into a staging texture and
-            // the data is fetched on demand; for the experimental backend this
-            // is done synchronously.
             const auto *srcTexture = static_cast<const D3D11Texture *>(srcLocation.texture);
-            const auto *dstBuffer = static_cast<const D3D11Buffer *>(dstLocation.buffer);
+            auto *dstBuffer = const_cast<D3D11Buffer *>(static_cast<const D3D11Buffer *>(dstLocation.buffer));
 
-            if (dstBuffer == nullptr || dstBuffer->mappedMemory == nullptr)
+            if (dstBuffer == nullptr || srcTexture == nullptr || srcTexture->d3d == nullptr)
+                return;
+
+            uint8_t *dstBasePtr = !dstBuffer->cpuData.empty()
+                ? dstBuffer->cpuData.data()
+                : reinterpret_cast<uint8_t *>(dstBuffer->mappedMemory);
+            if (dstBasePtr == nullptr)
                 return;
 
             Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
@@ -1329,7 +1702,7 @@ namespace plume
             stagingDesc.Height = srcTexture->desc.height;
             stagingDesc.MipLevels = 1;
             stagingDesc.ArraySize = 1;
-            stagingDesc.Format = ConvertFormat(srcTexture->desc.format);
+            stagingDesc.Format = ConvertTextureResourceFormat(srcTexture->desc.format);
             stagingDesc.SampleDesc.Count = 1;
             stagingDesc.Usage = D3D11_USAGE_STAGING;
             stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
@@ -1337,17 +1710,22 @@ namespace plume
             if (FAILED(device->d3d->CreateTexture2D(&stagingDesc, nullptr, staging.GetAddressOf())))
                 return;
 
-            context->CopyResource(staging.Get(), srcTexture->d3d.Get());
+            UINT srcMipLevels = std::max<UINT>(1u, srcTexture->desc.mipLevels);
+            UINT srcSubresource = D3D11CalcSubresource(srcLocation.subresource.mipLevel, srcLocation.subresource.arrayIndex, srcMipLevels);
+            context->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, srcTexture->d3d.Get(), srcSubresource, nullptr);
 
             D3D11_MAPPED_SUBRESOURCE mapped = {};
             if (SUCCEEDED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
             {
-                uint8_t *destination = reinterpret_cast<uint8_t *>(dstBuffer->mappedMemory) + dstLocation.placedFootprint.offset;
+                UINT dstRowPitch = 0, dstDepthPitch = 0, bw = 0, bh = 0;
+                ComputePlacedFootprintPitches(dstLocation, srcTexture->desc.format, dstRowPitch, dstDepthPitch, bw, bh);
+
+                uint8_t *destination = dstBasePtr + dstLocation.placedFootprint.offset;
                 const uint8_t *source = reinterpret_cast<const uint8_t *>(mapped.pData);
 
-                UINT rowSize = std::min<UINT>(UINT(dstLocation.placedFootprint.rowWidth), UINT(mapped.RowPitch));
+                UINT rowSize = std::min<UINT>(dstRowPitch, UINT(mapped.RowPitch));
                 for (uint32_t row = 0; row < srcTexture->desc.height; row++)
-                    memcpy(destination + row * dstLocation.placedFootprint.rowWidth, source + row * mapped.RowPitch, rowSize);
+                    memcpy(destination + row * dstRowPitch, source + row * mapped.RowPitch, rowSize);
 
                 context->Unmap(staging.Get(), 0);
             }
@@ -1358,9 +1736,13 @@ namespace plume
         {
             const auto *dstTexture = static_cast<const D3D11Texture *>(dstLocation.texture);
             const auto *srcTexture = static_cast<const D3D11Texture *>(srcLocation.texture);
+            if (dstTexture->d3d == nullptr || srcTexture->d3d == nullptr)
+                return;
 
-            UINT dstSubresource = dstLocation.subresource.mipLevel * std::max(dstTexture->desc.arraySize, 1u) + dstLocation.subresource.arrayIndex;
-            UINT srcSubresource = srcLocation.subresource.mipLevel * std::max(srcTexture->desc.arraySize, 1u) + srcLocation.subresource.arrayIndex;
+            UINT dstMipLevels = std::max<UINT>(1u, dstTexture->desc.mipLevels);
+            UINT srcMipLevels = std::max<UINT>(1u, srcTexture->desc.mipLevels);
+            UINT dstSubresource = D3D11CalcSubresource(dstLocation.subresource.mipLevel, dstLocation.subresource.arrayIndex, dstMipLevels);
+            UINT srcSubresource = D3D11CalcSubresource(srcLocation.subresource.mipLevel, srcLocation.subresource.arrayIndex, srcMipLevels);
 
             D3D11_BOX box = {};
             const D3D11_BOX *boxPtr = nullptr;
@@ -1381,14 +1763,13 @@ namespace plume
 
     void D3D11CommandList::copyBuffer(const RenderBuffer *dstBuffer, const RenderBuffer *srcBuffer)
     {
-        std::lock_guard lock(device->contextMutex);
-
         if (dstBuffer == nullptr || srcBuffer == nullptr)
             return;
 
-        device->immediateContext->CopyResource(
-            static_cast<const D3D11Buffer *>(dstBuffer)->d3d.Get(),
-            static_cast<const D3D11Buffer *>(srcBuffer)->d3d.Get());
+        const auto *dst = static_cast<const D3D11Buffer *>(dstBuffer);
+        const auto *src = static_cast<const D3D11Buffer *>(srcBuffer);
+        uint64_t copySize = std::min(dst->size, src->size);
+        copyBufferRegion(RenderBufferReference(dstBuffer, 0), RenderBufferReference(srcBuffer, 0), copySize);
     }
 
     void D3D11CommandList::copyTexture(const RenderTexture *dstTexture, const RenderTexture *srcTexture)
@@ -1398,9 +1779,12 @@ namespace plume
         if (dstTexture == nullptr || srcTexture == nullptr)
             return;
 
-        device->immediateContext->CopyResource(
-            static_cast<const D3D11Texture *>(dstTexture)->d3d.Get(),
-            static_cast<const D3D11Texture *>(srcTexture)->d3d.Get());
+        const auto *dst = static_cast<const D3D11Texture *>(dstTexture);
+        const auto *src = static_cast<const D3D11Texture *>(srcTexture);
+        if (dst->d3d == nullptr || src->d3d == nullptr)
+            return;
+
+        device->immediateContext->CopyResource(dst->d3d.Get(), src->d3d.Get());
     }
 
     void D3D11CommandList::resolveTexture(const RenderTexture *dstTexture, const RenderTexture *srcTexture)
@@ -1412,24 +1796,18 @@ namespace plume
 
         const auto *dst = static_cast<const D3D11Texture *>(dstTexture);
         const auto *src = static_cast<const D3D11Texture *>(srcTexture);
-
-        DXGI_FORMAT format = ConvertFormat(dst->desc.format);
-
-        // D3D11 cannot resolve depth buffers; fall back to copying the first
-        // sample (experimental limitation).
-        if (dst->desc.flags & RenderTextureFlag::DEPTH_TARGET)
-        {
-            device->immediateContext->CopySubresourceRegion(dst->d3d.Get(), 0, 0, 0, 0, src->d3d.Get(), 0, nullptr);
+        if (dst->d3d == nullptr || src->d3d == nullptr)
             return;
-        }
 
+        if (dst->desc.flags & RenderTextureFlag::DEPTH_TARGET)
+            return;
+
+        DXGI_FORMAT format = ConvertRenderTargetViewFormat(dst->desc.format);
         device->immediateContext->ResolveSubresource(dst->d3d.Get(), 0, src->d3d.Get(), 0, format);
     }
 
     void D3D11CommandList::resolveTextureRegion(const RenderTexture *dstTexture, uint32_t dstX, uint32_t dstY, const RenderTexture *srcTexture, const RenderRect *srcRect, RenderResolveMode resolveMode)
     {
-        // Region-based resolves are not supported; the renderer only uses full
-        // resolves on this backend.
         resolveTexture(dstTexture, srcTexture);
     }
 
@@ -1461,7 +1839,19 @@ namespace plume
         if (pool == nullptr || queryIndex >= pool->count)
             return;
 
+        if (queryIndex == 0 && !pool->disjointActive && pool->disjointQuery != nullptr)
+        {
+            device->immediateContext->Begin(pool->disjointQuery.Get());
+            pool->disjointActive = true;
+        }
+
         device->immediateContext->End(pool->timestampQueries[queryIndex].Get());
+
+        if (queryIndex + 1 == pool->count && pool->disjointActive && pool->disjointQuery != nullptr)
+        {
+            device->immediateContext->End(pool->disjointQuery.Get());
+            pool->disjointActive = false;
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -1486,39 +1876,37 @@ namespace plume
 
     void D3D11CommandQueue::executeCommandLists(const RenderCommandList **commandLists, uint32_t commandListCount, RenderCommandSemaphore **waitSemaphores, uint32_t waitSemaphoreCount, RenderCommandSemaphore **signalSemaphores, uint32_t signalSemaphoreCount, RenderCommandFence *signalFence)
     {
-        // Commands were already forwarded to the immediate context in
-        // submission order; flush and signal the fence via an event query.
         std::lock_guard lock(executionMutex);
-
-        {
-            std::lock_guard contextLock(device->contextMutex);
-            device->immediateContext->Flush();
-        }
+        std::lock_guard contextLock(device->contextMutex);
 
         if (signalFence != nullptr)
         {
             auto fence = static_cast<D3D11CommandFence *>(signalFence);
-            std::lock_guard contextLock(device->contextMutex);
+            fence->signalled.store(false, std::memory_order_release);
             device->immediateContext->End(fence->eventQuery.Get());
         }
+
+        device->immediateContext->Flush();
     }
 
     void D3D11CommandQueue::waitForCommandFence(RenderCommandFence *fence)
     {
         auto d3dFence = static_cast<D3D11CommandFence *>(fence);
-        if (d3dFence == nullptr || d3dFence->signalled.load())
+        if (d3dFence == nullptr || d3dFence->signalled.load(std::memory_order_acquire))
             return;
 
-        while (!d3dFence->signalled.load())
+        while (!d3dFence->signalled.load(std::memory_order_acquire))
         {
-            std::lock_guard contextLock(device->contextMutex);
-
-            BOOL data = FALSE;
-            HRESULT hr = device->immediateContext->GetData(d3dFence->eventQuery.Get(), &data, sizeof(data), 0);
-            if (SUCCEEDED(hr) && data)
             {
-                d3dFence->signalled.store(true);
-                break;
+                std::lock_guard contextLock(device->contextMutex);
+
+                BOOL data = FALSE;
+                HRESULT hr = device->immediateContext->GetData(d3dFence->eventQuery.Get(), &data, sizeof(data), 0);
+                if (SUCCEEDED(hr) && data)
+                {
+                    d3dFence->signalled.store(true, std::memory_order_release);
+                    break;
+                }
             }
 
             Sleep(1);
@@ -1538,12 +1926,14 @@ namespace plume
         : device(device)
         , queue(queue)
         , renderWindow(renderWindow)
-        , textureCount(textureCount)
+        , textureCount(std::max<uint32_t>(textureCount, 2u))
         , format(format)
         , maxFrameLatency(maxFrameLatency)
     {
         Microsoft::WRL::ComPtr<IDXGIFactory2> factory;
         device->dxgiAdapter->GetParent(IID_PPV_ARGS(factory.GetAddressOf()));
+        if (factory == nullptr)
+            return;
 
         DXGI_SWAP_CHAIN_DESC1 swapChainDesc = {};
         swapChainDesc.Width = 0;
@@ -1552,7 +1942,7 @@ namespace plume
         swapChainDesc.Stereo = FALSE;
         swapChainDesc.SampleDesc.Count = 1;
         swapChainDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        swapChainDesc.BufferCount = textureCount;
+        swapChainDesc.BufferCount = this->textureCount;
         swapChainDesc.Scaling = DXGI_SCALING_STRETCH;
         swapChainDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
         swapChainDesc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
@@ -1561,8 +1951,15 @@ namespace plume
 
         if (FAILED(hr))
         {
-            // Fall back to FLIP_SEQUENTIAL on older systems.
             swapChainDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+            hr = factory->CreateSwapChainForHwnd(device->d3d.Get(), renderWindow, &swapChainDesc, nullptr, nullptr, d3d.GetAddressOf());
+        }
+
+        if (FAILED(hr))
+        {
+            swapChainDesc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+            swapChainDesc.BufferCount = 1;
+            swapChainDesc.Scaling = DXGI_SCALING_STRETCH;
             hr = factory->CreateSwapChainForHwnd(device->d3d.Get(), renderWindow, &swapChainDesc, nullptr, nullptr, d3d.GetAddressOf());
         }
 
@@ -1576,6 +1973,19 @@ namespace plume
             Microsoft::WRL::ComPtr<IDXGISwapChain2> swapChain2;
             if (SUCCEEDED(d3d.As(&swapChain2)))
                 swapChain2->SetMaximumFrameLatency(maxFrameLatency);
+        }
+
+        Microsoft::WRL::ComPtr<IDXGIOutput> output;
+        if (SUCCEEDED(d3d->GetContainingOutput(output.GetAddressOf())) && output != nullptr)
+        {
+            DXGI_OUTPUT_DESC outputDesc = {};
+            if (SUCCEEDED(output->GetDesc(&outputDesc)))
+            {
+                DEVMODEW devMode = {};
+                devMode.dmSize = sizeof(devMode);
+                if (EnumDisplaySettingsW(outputDesc.DeviceName, ENUM_CURRENT_SETTINGS, &devMode) && devMode.dmDisplayFrequency > 1)
+                    refreshRate = devMode.dmDisplayFrequency;
+            }
         }
 
         createBuffers();
@@ -1597,11 +2007,9 @@ namespace plume
 
         width = swapChainDesc.Width;
         height = swapChainDesc.Height;
-        textureCount = swapChainDesc.BufferCount;
 
         if (width == 0 || height == 0)
         {
-            // Minimized window; resolvable through needsResize().
             empty = true;
             return;
         }
@@ -1609,35 +2017,48 @@ namespace plume
         textures.clear();
         textureDescs.clear();
 
-        for (uint32_t i = 0; i < textureCount; i++)
+        // On D3D11 flip-model and discard swap chains, DXGI only exposes
+        // buffer index 0 (GetBuffer(i > 0) returns DXGI_ERROR_INVALID_CALL)
+        // and rotates the underlying flip buffers automatically on Present().
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> backBuffer;
+        HRESULT hr = swapChain->GetBuffer(0, IID_PPV_ARGS(backBuffer.GetAddressOf()));
+        if (FAILED(hr) || backBuffer == nullptr)
         {
-            Microsoft::WRL::ComPtr<ID3D11Texture2D> backBuffer;
-            swapChain->GetBuffer(i, IID_PPV_ARGS(backBuffer.GetAddressOf()));
-
-            RenderTextureDesc desc = RenderTextureDesc::Texture2D(width, height, 1, format, RenderTextureFlag::RENDER_TARGET);
-            textureDescs.push_back(desc);
-
-            Microsoft::WRL::ComPtr<ID3D11Resource> resource;
-            backBuffer.As(&resource);
-            textures.push_back(std::make_unique<D3D11Texture>(device, resource, desc));
+            empty = true;
+            return;
         }
 
+        RenderTextureDesc desc = RenderTextureDesc::Texture2D(width, height, 1, format, RenderTextureFlag::RENDER_TARGET);
+        textureDescs.push_back(desc);
+
+        Microsoft::WRL::ComPtr<ID3D11Resource> resource;
+        backBuffer.As(&resource);
+        textures.push_back(std::make_unique<D3D11Texture>(device, resource, desc));
+
+        currentTextureIndex = 0;
         empty = false;
     }
 
     void D3D11SwapChain::releaseBuffers()
     {
+        if (device != nullptr && device->immediateContext != nullptr)
+        {
+            std::lock_guard lock(device->contextMutex);
+            device->immediateContext->OMSetRenderTargets(0, nullptr, nullptr);
+            device->immediateContext->Flush();
+        }
+
         textures.clear();
         textureDescs.clear();
     }
 
     bool D3D11SwapChain::present(uint32_t textureIndex, RenderCommandSemaphore **waitSemaphores, uint32_t waitSemaphoreCount)
     {
-        if (d3d == nullptr)
+        if (d3d == nullptr || empty)
             return false;
 
         HRESULT hr = d3d->Present(vsyncEnabled ? 1 : 0, 0);
-        currentTextureIndex = textureIndex;
+        currentTextureIndex = 0;
         return SUCCEEDED(hr);
     }
 
@@ -1653,23 +2074,43 @@ namespace plume
 
         releaseBuffers();
 
-        HRESULT hr = d3d->ResizeBuffers(textureCount, 0, 0, ConvertSwapChainFormat(format), 0);
+        RECT clientRect = {};
+        uint32_t clientWidth = 0;
+        uint32_t clientHeight = 0;
+        if (renderWindow != nullptr && GetClientRect(renderWindow, &clientRect))
+        {
+            clientWidth = uint32_t(std::max<LONG>(0, clientRect.right - clientRect.left));
+            clientHeight = uint32_t(std::max<LONG>(0, clientRect.bottom - clientRect.top));
+        }
+
+        if (clientWidth == 0 || clientHeight == 0)
+        {
+            width = 0;
+            height = 0;
+            empty = true;
+            return true;
+        }
+
+        HRESULT hr = d3d->ResizeBuffers(0, clientWidth, clientHeight, DXGI_FORMAT_UNKNOWN, 0);
         if (FAILED(hr))
             return false;
 
         createBuffers();
-        return true;
+        return !empty;
     }
 
     bool D3D11SwapChain::needsResize() const
     {
-        if (d3d == nullptr)
+        if (d3d == nullptr || renderWindow == nullptr)
             return false;
 
-        DXGI_SWAP_CHAIN_DESC1 desc = {};
-        d3d->GetDesc1(&desc);
+        RECT clientRect = {};
+        if (!GetClientRect(renderWindow, &clientRect))
+            return false;
 
-        return desc.Width != width || desc.Height != height || empty;
+        uint32_t clientWidth = uint32_t(std::max<LONG>(0, clientRect.right - clientRect.left));
+        uint32_t clientHeight = uint32_t(std::max<LONG>(0, clientRect.bottom - clientRect.top));
+        return clientWidth != width || clientHeight != height;
     }
 
     void D3D11SwapChain::setVsyncEnabled(bool vsyncEnabled)
@@ -1702,7 +2143,7 @@ namespace plume
 
     uint32_t D3D11SwapChain::getTextureCount() const
     {
-        return textureCount;
+        return uint32_t(textures.size());
     }
 
     bool D3D11SwapChain::acquireTexture(RenderCommandSemaphore *signalSemaphore, uint32_t *textureIndex)
@@ -1710,17 +2151,8 @@ namespace plume
         if (d3d == nullptr || textures.empty())
             return false;
 
-        // GetCurrentBackBufferIndex is an IDXGISwapChain3 method; the backend
-        // keeps an IDXGISwapChain1, so query for the newer interface and fall
-        // back to our own counter where the runtime is too old.
-        Microsoft::WRL::ComPtr<IDXGISwapChain3> swapChain3;
-        if (SUCCEEDED(d3d.As(&swapChain3)))
-            currentTextureIndex = swapChain3->GetCurrentBackBufferIndex();
-
-        // Without the flip-model index, the texture just presented is known to
-        // be free again, so cycle through the buffers in order.
-        currentTextureIndex %= textureCount;
-        *textureIndex = currentTextureIndex;
+        currentTextureIndex = 0;
+        *textureIndex = 0;
         return true;
     }
 
@@ -1871,6 +2303,96 @@ namespace plume
         bufferDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
 
         d3d->CreateBuffer(&bufferDesc, nullptr, pushConstantBuffer.GetAddressOf());
+    }
+
+    ID3D11Buffer *D3D11Device::EnsureRootConstantBuffer(uint32_t slot)
+    {
+        if (slot >= std::size(rootConstantBuffers))
+            return nullptr;
+
+        if (rootConstantBuffers[slot] == nullptr)
+        {
+            D3D11_BUFFER_DESC bufferDesc = {};
+            bufferDesc.ByteWidth = 4096;
+            bufferDesc.Usage = D3D11_USAGE_DYNAMIC;
+            bufferDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+            bufferDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+            d3d->CreateBuffer(&bufferDesc, nullptr, rootConstantBuffers[slot].GetAddressOf());
+        }
+
+        return rootConstantBuffers[slot].Get();
+    }
+
+    ID3D11Buffer *D3D11Device::UploadDynamicVertexSlice(uint32_t slot, const void *data, uint64_t byteSize)
+    {
+        if (slot >= std::size(dynamicVertexBuffers) || data == nullptr || byteSize == 0)
+            return nullptr;
+
+        uint64_t requiredSize = std::max<uint64_t>((byteSize + 15ull) & ~15ull, 256ull);
+        if (dynamicVertexBuffers[slot] == nullptr || dynamicVertexBufferSizes[slot] < requiredSize)
+        {
+            uint64_t allocSize = std::max<uint64_t>(requiredSize, dynamicVertexBufferSizes[slot] * 2);
+            allocSize = std::max<uint64_t>(allocSize, 64 * 1024ull);
+
+            D3D11_BUFFER_DESC bufferDesc = {};
+            bufferDesc.ByteWidth = UINT(allocSize);
+            bufferDesc.Usage = D3D11_USAGE_DYNAMIC;
+            bufferDesc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+            bufferDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+
+            dynamicVertexBuffers[slot].Reset();
+            if (FAILED(d3d->CreateBuffer(&bufferDesc, nullptr, dynamicVertexBuffers[slot].GetAddressOf())))
+            {
+                dynamicVertexBufferSizes[slot] = 0;
+                return nullptr;
+            }
+            dynamicVertexBufferSizes[slot] = allocSize;
+        }
+
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        if (SUCCEEDED(immediateContext->Map(dynamicVertexBuffers[slot].Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+        {
+            memcpy(mapped.pData, data, size_t(byteSize));
+            immediateContext->Unmap(dynamicVertexBuffers[slot].Get(), 0);
+        }
+
+        return dynamicVertexBuffers[slot].Get();
+    }
+
+    ID3D11Buffer *D3D11Device::UploadDynamicIndexSlice(const void *data, uint64_t byteSize)
+    {
+        if (data == nullptr || byteSize == 0)
+            return nullptr;
+
+        uint64_t requiredSize = std::max<uint64_t>((byteSize + 15ull) & ~15ull, 256ull);
+        if (dynamicIndexBuffer == nullptr || dynamicIndexBufferSize < requiredSize)
+        {
+            uint64_t allocSize = std::max<uint64_t>(requiredSize, dynamicIndexBufferSize * 2);
+            allocSize = std::max<uint64_t>(allocSize, 64 * 1024ull);
+
+            D3D11_BUFFER_DESC bufferDesc = {};
+            bufferDesc.ByteWidth = UINT(allocSize);
+            bufferDesc.Usage = D3D11_USAGE_DYNAMIC;
+            bufferDesc.BindFlags = D3D11_BIND_INDEX_BUFFER;
+            bufferDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+
+            dynamicIndexBuffer.Reset();
+            if (FAILED(d3d->CreateBuffer(&bufferDesc, nullptr, dynamicIndexBuffer.GetAddressOf())))
+            {
+                dynamicIndexBufferSize = 0;
+                return nullptr;
+            }
+            dynamicIndexBufferSize = allocSize;
+        }
+
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        if (SUCCEEDED(immediateContext->Map(dynamicIndexBuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+        {
+            memcpy(mapped.pData, data, size_t(byteSize));
+            immediateContext->Unmap(dynamicIndexBuffer.Get(), 0);
+        }
+
+        return dynamicIndexBuffer.Get();
     }
 
     void D3D11Device::EnsureDummyResources()
@@ -2185,7 +2707,7 @@ namespace plume
         {
             D3D11_BLEND_DESC blendDesc = {};
             blendDesc.AlphaToCoverageEnable = desc.alphaToCoverageEnabled;
-            blendDesc.IndependentBlendEnable = FALSE;
+            blendDesc.IndependentBlendEnable = desc.renderTargetCount > 1 ? TRUE : FALSE;
 
             for (uint32_t i = 0; i < RenderGraphicsPipelineDesc::MaxRenderTargets; i++)
             {
@@ -2218,7 +2740,10 @@ namespace plume
             depthDesc.FrontFace.StencilDepthFailOp = ConvertStencilOp(desc.stencilFrontFace.depthFailOp);
             depthDesc.FrontFace.StencilPassOp = ConvertStencilOp(desc.stencilFrontFace.passOp);
             depthDesc.FrontFace.StencilFunc = ConvertComparison(desc.stencilFrontFace.compareFunction);
-            depthDesc.BackFace = depthDesc.FrontFace;
+            depthDesc.BackFace.StencilFailOp = ConvertStencilOp(desc.stencilBackFace.failOp);
+            depthDesc.BackFace.StencilDepthFailOp = ConvertStencilOp(desc.stencilBackFace.depthFailOp);
+            depthDesc.BackFace.StencilPassOp = ConvertStencilOp(desc.stencilBackFace.passOp);
+            depthDesc.BackFace.StencilFunc = ConvertComparison(desc.stencilBackFace.compareFunction);
 
             d3d->CreateDepthStencilState(&depthDesc, pipeline->depthStencilState.GetAddressOf());
         }
@@ -2235,7 +2760,9 @@ namespace plume
             default:                    rasterizerDesc.CullMode = D3D11_CULL_NONE; break;
             }
 
-            rasterizerDesc.FrontCounterClockwise = TRUE;
+            // Plume defines front-facing triangles as clockwise (matching
+            // plume_d3d12.cpp FrontCounterClockwise = FALSE and Vulkan CW).
+            rasterizerDesc.FrontCounterClockwise = FALSE;
             rasterizerDesc.DepthBias = desc.dynamicDepthBiasEnabled ? 0 : desc.depthBias;
             rasterizerDesc.DepthBiasClamp = desc.depthBiasClamp;
             rasterizerDesc.SlopeScaledDepthBias = desc.dynamicDepthBiasEnabled ? 0.0f : desc.slopeScaledDepthBias;
@@ -2392,13 +2919,23 @@ namespace plume
     RenderSampleCounts D3D11Device::getSampleCountsSupported(RenderFormat format) const
     {
         DXGI_FORMAT dxgiFormat = ConvertFormat(format);
+        DXGI_FORMAT srvFormat = ConvertShaderResourceViewFormat(format);
         RenderSampleCounts result = RenderSampleCount::COUNT_1;
 
-        UINT qualityLevels = 0;
         for (UINT sampleCount : { 2u, 4u, 8u, 16u })
         {
-            if (SUCCEEDED(d3d->CheckMultisampleQualityLevels(dxgiFormat, sampleCount, &qualityLevels)) && qualityLevels > 0)
-                result |= RenderSampleCounts(sampleCount);
+            UINT qualityLevels = 0;
+            if (FAILED(d3d->CheckMultisampleQualityLevels(dxgiFormat, sampleCount, &qualityLevels)) || qualityLevels == 0)
+                continue;
+
+            if (srvFormat != dxgiFormat && srvFormat != DXGI_FORMAT_UNKNOWN)
+            {
+                UINT srvQualityLevels = 0;
+                if (FAILED(d3d->CheckMultisampleQualityLevels(srvFormat, sampleCount, &srvQualityLevels)) || srvQualityLevels == 0)
+                    continue;
+            }
+
+            result |= RenderSampleCounts(sampleCount);
         }
 
         return result;
@@ -2447,6 +2984,7 @@ namespace plume
         if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf()))))
             return nullptr;
 
+        Microsoft::WRL::ComPtr<IDXGIAdapter> firstAdapter;
         Microsoft::WRL::ComPtr<IDXGIAdapter> selectedAdapter;
 
         for (UINT i = 0;; i++)
@@ -2454,6 +2992,9 @@ namespace plume
             Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
             if (factory->EnumAdapters(i, adapter.GetAddressOf()) == DXGI_ERROR_NOT_FOUND)
                 break;
+
+            if (firstAdapter == nullptr)
+                firstAdapter = adapter;
 
             DXGI_ADAPTER_DESC adapterDesc = {};
             adapter->GetDesc(&adapterDesc);
@@ -2467,6 +3008,9 @@ namespace plume
                 break;
             }
         }
+
+        if (selectedAdapter == nullptr)
+            selectedAdapter = firstAdapter;
 
         if (selectedAdapter == nullptr)
             return nullptr;
@@ -2493,9 +3037,28 @@ namespace plume
             &featureLevel,
             nullptr);
 
+        if (FAILED(hr) && (flags & D3D11_CREATE_DEVICE_DEBUG))
+        {
+            // Retry without the debug layer (Graphics Tools not installed)
+            // while keeping D3D_FEATURE_LEVEL_11_1 in the feature-level list.
+            flags &= ~D3D11_CREATE_DEVICE_DEBUG;
+            hr = D3D11CreateDevice(
+                selectedAdapter.Get(),
+                D3D_DRIVER_TYPE_UNKNOWN,
+                nullptr,
+                flags,
+                featureLevels,
+                UINT(std::size(featureLevels)),
+                D3D11_SDK_VERSION,
+                device.GetAddressOf(),
+                &featureLevel,
+                nullptr);
+        }
+
         if (FAILED(hr))
         {
-            // Retry without the debug layer and without 11_1.
+            // Older systems without the Windows 7 Platform Update reject
+            // D3D_FEATURE_LEVEL_11_1 with E_INVALIDARG; fall back to 11_0.
             flags &= ~D3D11_CREATE_DEVICE_DEBUG;
             hr = D3D11CreateDevice(
                 selectedAdapter.Get(),

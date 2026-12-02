@@ -103,6 +103,8 @@ namespace plume
         Microsoft::WRL::ComPtr<ID3D11Buffer> d3d;
         Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> defaultSrv;
         D3D11_BUFFER_DESC desc = {};
+        RenderHeapType heapType = RenderHeapType::DEFAULT;
+        std::vector<uint8_t> cpuData;
         uint64_t size = 0;
         uint64_t deviceAddress = 0; // Synthetic token, only valid inside this backend.
         void *mappedMemory = nullptr;
@@ -120,9 +122,11 @@ namespace plume
 
     struct D3D11TextureView : RenderTextureView
     {
+        ID3D11Resource *resource = nullptr;
         Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
         Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv;
         Microsoft::WRL::ComPtr<ID3D11DepthStencilView> dsv;
+        Microsoft::WRL::ComPtr<ID3D11DepthStencilView> readOnlyDsv;
         Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> uav;
         RenderTextureViewDimension dimension = RenderTextureViewDimension::UNKNOWN;
         uint32_t width = 0;
@@ -187,6 +191,7 @@ namespace plume
 
         std::vector<Slot> slots;
         std::vector<RenderDescriptorRange> ranges;
+        bool isSamplerSet = false;
         std::atomic<uint64_t> version = 1;
 
         D3D11DescriptorSet(D3D11Device *device, const RenderDescriptorSetDesc &desc);
@@ -264,6 +269,7 @@ namespace plume
         {
             RenderBufferReference reference;
             bool valid = false;
+            bool dirty = false;
         };
         RootDescriptorBinding boundRootDescriptors[4] = {};
 
@@ -284,6 +290,7 @@ namespace plume
         float depthBias = 0.0f;
         float depthBiasClamp = 0.0f;
         float slopeScaledDepthBias = 0.0f;
+        Microsoft::WRL::ComPtr<ID3D11RasterizerState> dynamicRasterizerState;
 
         D3D11CommandList(D3D11Device *device, D3D11CommandQueue *queue);
         ~D3D11CommandList() override;
@@ -401,6 +408,7 @@ namespace plume
         std::vector<Microsoft::WRL::ComPtr<ID3D11Query>> timestampQueries;
         Microsoft::WRL::ComPtr<ID3D11Query> disjointQuery;
         std::vector<uint64_t> results;
+        bool disjointActive = false;
 
         D3D11QueryPool(D3D11Device *device, uint32_t queryCount);
 
@@ -435,9 +443,18 @@ namespace plume
         ID3D11RasterizerState *appliedRasterizerState = nullptr;
         const D3D11DescriptorSet *appliedDescriptorSets[8] = {};
         uint64_t appliedDescriptorSetVersions[8] = {};
+        const D3D11DescriptorSet *appliedSamplerSet = nullptr;
+        uint64_t appliedSamplerSetVersion = 0;
 
-        // Emulated push constant storage (replaces the D3D12 root constants).
+        // Emulated push constant & root constant storage (replaces D3D12 root constants/CBVs).
         Microsoft::WRL::ComPtr<ID3D11Buffer> pushConstantBuffer;
+        Microsoft::WRL::ComPtr<ID3D11Buffer> rootConstantBuffers[4];
+
+        // Dynamic vertex/index staging buffers for CPU upload allocations.
+        Microsoft::WRL::ComPtr<ID3D11Buffer> dynamicVertexBuffers[16];
+        uint64_t dynamicVertexBufferSizes[16] = {};
+        Microsoft::WRL::ComPtr<ID3D11Buffer> dynamicIndexBuffer;
+        uint64_t dynamicIndexBufferSize = 0;
 
         // Dummy resources bound to unused descriptor window slots so every
         // register window stays valid (replaces the bindless null descriptors).
@@ -451,6 +468,9 @@ namespace plume
         ~D3D11Device() override;
 
         void EnsurePushConstantBuffer();
+        ID3D11Buffer *EnsureRootConstantBuffer(uint32_t slot);
+        ID3D11Buffer *UploadDynamicVertexSlice(uint32_t slot, const void *data, uint64_t byteSize);
+        ID3D11Buffer *UploadDynamicIndexSlice(const void *data, uint64_t byteSize);
         void EnsureDummyResources();
         ID3D11ShaderResourceView *GetDummySrv(uint32_t windowIndex);
         ID3D11SamplerState *GetDummySampler();
