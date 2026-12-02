@@ -42,9 +42,9 @@ string(TOLOWER "${UNLEASHED_RECOMP_ARCHITECTURE}" UNLEASHED_RECOMP_ARCHITECTURE)
 message(STATUS "Detected architecture: ${UNLEASHED_RECOMP_ARCHITECTURE}")
 
 if (UNLEASHED_RECOMP_ARCHITECTURE STREQUAL "x86_64" OR UNLEASHED_RECOMP_ARCHITECTURE STREQUAL "amd64")
-    # Target Sandy Bridge for all projects
+    # Target Nehalem (SSE4.2 + POPCNT, no AVX) for 2012-era low-end CPU compatibility
     add_compile_options(
-        -march=sandybridge
+        -march=nehalem
     )
 endif()
 

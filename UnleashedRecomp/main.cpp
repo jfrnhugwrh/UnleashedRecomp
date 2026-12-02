@@ -178,16 +178,10 @@ void init()
     // Execute CPUID for processor info and feature bits.
     __get_cpuid(1, &eax, &ebx, &ecx, &edx);
 
-    // Check for AVX support.
+    // Check for AVX support (non-fatal for 2012-era non-AVX CPUs).
     if ((ecx & (1 << 28)) == 0)
     {
-        printf("[*] CPU does not support the AVX instruction set.\n");
-
-#ifdef _WIN32
-        MessageBoxA(nullptr, "Your CPU does not meet the minimum system requirements.", "Unleashed Recompiled", MB_ICONERROR);
-#endif
-
-        std::_Exit(1);
+        printf("[*] CPU does not support the AVX instruction set; continuing without AVX.\n");
     }
 }
 #endif
