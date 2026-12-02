@@ -2244,10 +2244,7 @@ bool Video::CreateHostDevice(const char *sdlVideoDriver, bool graphicsApiRetry)
 
     g_resolveMsaaColorShaders[0] = CREATE_SHADER(resolve_msaa_color_2x);
     g_resolveMsaaColorShaders[1] = CREATE_SHADER(resolve_msaa_color_4x);
-    // The 8x MSAA resolve shaders are a heavy DX12-era feature not provided by
-    // the experimental D3D11 backend (8x MSAA is unavailable there).
-    if (!g_d3d11)
-        g_resolveMsaaColorShaders[2] = CREATE_SHADER(resolve_msaa_color_8x);
+    g_resolveMsaaColorShaders[2] = CREATE_SHADER(resolve_msaa_color_8x);
 
     for (size_t i = 0; i < std::size(g_resolveMsaaDepthPipelines); i++)
     {
@@ -2261,8 +2258,6 @@ bool Video::CreateHostDevice(const char *sdlVideoDriver, bool graphicsApiRetry)
             pixelShader = CREATE_SHADER(resolve_msaa_depth_4x);
             break;
         case 2:
-            if (g_d3d11)
-                continue;
             pixelShader = CREATE_SHADER(resolve_msaa_depth_8x);
             break;
         }
@@ -2730,7 +2725,7 @@ static void DrawProfiler()
         ImGui::Text("Hardware Depth Resolve: %s", g_hardwareDepthResolve ? "Enabled" : "Disabled");
         ImGui::NewLine();
 
-        ImGui::Text("API: %s", g_vulkan ? "Vulkan" : "D3D12");
+        ImGui::Text("API: %s", g_vulkan ? "Vulkan" : (g_d3d11 ? "D3D11" : "D3D12"));
         ImGui::Text("Device: %s", g_device->getDescription().name.c_str());
         ImGui::Text("Device Type: %s", DeviceTypeName(g_device->getDescription().type));
         ImGui::Text("VRAM: %.2f MiB", (double)(g_device->getDescription().dedicatedVideoMemory) / (1024.0 * 1024.0));
@@ -3742,8 +3737,10 @@ static void ExecutePendingStretchRectCommands(GuestSurface* renderTarget, GuestS
                 if (multiSampling && g_hardwareResolve)
                 {
                     bool hardwareDepthResolveAvailable = g_hardwareDepthResolve && !g_vulkan && g_capabilities.sampleLocations;
+                    bool canHardwareResolve = !g_d3d11 ||
+                        (texture->width == surface->width && texture->height == surface->height && texture->format == surface->format);
 
-                    if (surface->format != RenderFormat::D32_FLOAT || hardwareDepthResolveAvailable)
+                    if (canHardwareResolve && (surface->format != RenderFormat::D32_FLOAT || hardwareDepthResolveAvailable))
                     {
                         if (surface->format == RenderFormat::D32_FLOAT)
                             commandList->resolveTextureRegion(texture->texture, 0, 0, surface->texture, nullptr, RenderResolveMode::MIN);
@@ -4277,7 +4274,8 @@ static std::string_view GetGuestShaderCommonInclude()
 // The HLSL comes from the guest shader itself: XenosRecomp cannot emit an HLSL
 // cache yet, so CreateShader translates the guest container through the same
 // recompiler the offline tool uses (d3d11/d3d11_hlsl_recompiler.h).
-static std::unique_ptr<RenderShader> CreateD3D11GuestShader(GuestShader* guestShader, uint32_t specConstants)
+static std::unique_ptr<RenderShader> CreateD3D11GuestShader(GuestShader* guestShader, uint32_t specConstants,
+    std::shared_ptr<std::vector<uint8_t>>* outBlobStorage = nullptr)
 {
     if (!guestShader->d3d11HlslGenerated || guestShader->d3d11Hlsl.empty())
     {
@@ -4298,11 +4296,14 @@ static std::unique_ptr<RenderShader> CreateD3D11GuestShader(GuestShader* guestSh
         return nullptr;
     }
 
-    // Keep the compiled DXBC alive alongside the shader; callers hold the
-    // guest shader mutex.
-    guestShader->d3d11ShaderBlobs.push_back(std::make_shared<std::vector<uint8_t>>(
+    auto blobCopy = std::make_shared<std::vector<uint8_t>>(
         reinterpret_cast<uint8_t*>(bytecode->GetBufferPointer()),
-        reinterpret_cast<uint8_t*>(bytecode->GetBufferPointer()) + bytecode->GetBufferSize()));
+        reinterpret_cast<uint8_t*>(bytecode->GetBufferPointer()) + bytecode->GetBufferSize());
+
+    if (outBlobStorage != nullptr)
+        *outBlobStorage = std::move(blobCopy);
+    else
+        guestShader->d3d11ShaderBlobs.push_back(std::move(blobCopy));
 
     return g_device->createShader(bytecode->GetBufferPointer(), bytecode->GetBufferSize(), "main", RenderShaderFormat::DXIL);
 }
@@ -4488,11 +4489,18 @@ static RenderShader* GetOrLinkShader(GuestShader* guestShader, uint32_t specCons
 #ifdef UNLEASHED_RECOMP_D3D11
     if (shader == nullptr && g_d3d11)
     {
+        std::shared_ptr<std::vector<uint8_t>> blobStorage;
+        auto compiledShader = CreateD3D11GuestShader(guestShader, specConstants, &blobStorage);
+
         std::lock_guard lock(guestShader->mutex);
 
         auto& linkedShader = guestShader->linkedShaders[specConstants];
         if (linkedShader == nullptr)
-            linkedShader = CreateD3D11GuestShader(guestShader, specConstants);
+        {
+            if (blobStorage != nullptr)
+                guestShader->d3d11ShaderBlobs.push_back(std::move(blobStorage));
+            linkedShader = std::move(compiledShader);
+        }
 
         shader = linkedShader.get();
     }
@@ -5595,25 +5603,33 @@ static GuestShader* CreateShader(const be<uint32_t>* function, ResourceType reso
     const uint32_t functionSize = function[1] + function[2];
     XXH64_hash_t hash = XXH3_64bits(function, functionSize);
 
-#ifdef UNLEASHED_RECOMP_D3D11
-    // The D3D11 backend has no HLSL in the shader cache, but the guest shader
-    // container is still available here, so translate it to Shader Model 5.0
-    // HLSL now and keep it on the GuestShader for CreateD3D11GuestShader.
-    // NOTE: keep the result by value; the generator returns a std::string, so a
-    // string_view here would dangle.
-    std::string d3d11Hlsl = g_d3d11 ?
-        plume::D3D11GenerateGuestShaderHlsl(function, functionSize, GetGuestShaderCommonInclude()) :
-        std::string();
-#endif
-
     auto findResult = FindShaderCacheEntry(hash);
     GuestShader* shader = nullptr;
+
+#ifdef UNLEASHED_RECOMP_D3D11
+    auto populateD3D11Hlsl = [&](GuestShader* targetShader)
+    {
+        if (!g_d3d11 || targetShader->d3d11HlslGenerated)
+            return;
+
+        std::string d3d11Hlsl = plume::D3D11GenerateGuestShaderHlsl(function, functionSize, GetGuestShaderCommonInclude());
+        if (!d3d11Hlsl.empty())
+        {
+            targetShader->d3d11Hlsl = std::move(d3d11Hlsl);
+            targetShader->d3d11HlslGenerated = true;
+        }
+    };
+#endif
 
     if (findResult != nullptr)
     {
         if (findResult->guestShader == nullptr)
         {
             shader = g_userHeap.AllocPhysical<GuestShader>(resourceType);
+
+#ifdef UNLEASHED_RECOMP_D3D11
+            populateD3D11Hlsl(shader);
+#endif
 
             if (hash == 0x85ED723035ECF535)
                 shader->shader = CREATE_SHADER(blend_color_alpha_ps);
@@ -5633,17 +5649,16 @@ static GuestShader* CreateShader(const be<uint32_t>* function, ResourceType reso
     }
 
     if (shader == nullptr)
-        shader = g_userHeap.AllocPhysical<GuestShader>(resourceType);
-    else
-        shader->AddRef();
-
-#ifdef UNLEASHED_RECOMP_D3D11
-    if (g_d3d11 && !d3d11Hlsl.empty())
     {
-        shader->d3d11Hlsl = std::move(d3d11Hlsl);
-        shader->d3d11HlslGenerated = true;
-    }
+        shader = g_userHeap.AllocPhysical<GuestShader>(resourceType);
+#ifdef UNLEASHED_RECOMP_D3D11
+        populateD3D11Hlsl(shader);
 #endif
+    }
+    else
+    {
+        shader->AddRef();
+    }
 
     if (hash == 0x31173204A896098A)
         g_csdShader = shader;
